@@ -2,3 +2,7 @@
 CONFIG_BOARD_TYPE_XORIGIN_AIPI_LITE=y
 CONFIG_LANGUAGE_EN_US=y
 CONFIG_OTA_URL=""
+# baktraq's own flash layout: a smaller assets area, and room to keep recordings on the gadget.
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/v2/16m_baktraq.csv"
+# The large digits of the recording time.
+CONFIG_LV_FONT_MONTSERRAT_28=y

@@ -10,6 +10,8 @@ import java.io.IOException
 
 class GadgetException(msg: String) : IOException(msg)
 
+data class ReceiverConfig(val address: String, val keySet: Boolean)
+
 data class AccessPoint(val ssid: String, val rssi: Int, val authmode: Int)
 
 /** The gadget's own set-up hotspot at 192.168.4.1 (not a server). All calls go over [Network]. */
@@ -41,6 +43,27 @@ object GadgetSetup {
             network = n, connectMs = 5_000, readMs = 40_000)
         val o = r.json() ?: return "No answer from the gadget (HTTP ${r.code})"
         return if (o.optBoolean("success")) null else o.str("error").ifBlank { "The gadget could not join that network" }
+    }
+
+    fun config(n: Network): ReceiverConfig {
+        val r = get(n, "/advanced/config")
+        val o = r.json()
+        if (!r.ok || o == null) throw GadgetException("Could not read the gadget's receiver settings")
+        val address = o.opt("rec_url") as? String
+        val keySet = o.opt("rec_key_set") as? Boolean
+        if (address == null || keySet == null) throw GadgetException("The gadget did not send its receiver settings")
+        return ReceiverConfig(address, keySet)
+    }
+
+    /** Stores receiver settings. Returns null on success, or a short error. */
+    fun setReceiver(n: Network, address: String? = null, key: String? = null): String? {
+        val body = JSONObject()
+        address?.let { body.put("rec_url", it) }
+        key?.let { body.put("rec_key", it) }
+        val r = Http.call("$BASE/advanced/submit", "POST", body = Body.json(body),
+            network = n, connectMs = 5_000, readMs = 15_000)
+        return if (r.ok && r.json()?.optBoolean("success") == true) null
+            else "Could not save the receiver on the gadget (HTTP ${r.code})."
     }
 
     fun exit(n: Network): Boolean = runCatching {

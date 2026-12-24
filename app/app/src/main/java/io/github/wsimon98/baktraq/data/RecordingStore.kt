@@ -21,6 +21,7 @@ data class Recording(
     val summary: String?,
     /** Set for recordings from the gadget: "direct:<file>" (received by this phone) or "server:<id>" (picked up). */
     val gadget: String? = null,
+    val continuesGadgetId: String? = null,
     /** Set when the audio arrived but could not be opened; the received file is kept as <id>.ogg. */
     val problem: String? = null,
 ) {
@@ -85,6 +86,7 @@ object RecordingStore {
             bookmarks = (0 until bms.length()).map { bms.getLong(it) },
             summary = o.optString("summary").ifBlank { null },
             gadget = o.optString("gadget").ifBlank { null },
+            continuesGadgetId = o.optString("continuesGadgetId").ifBlank { null },
             problem = o.optString("problem").ifBlank { null },
         )
     }.getOrNull()
@@ -101,6 +103,7 @@ object RecordingStore {
             .put("bookmarks", JSONArray().apply { r.bookmarks.sorted().forEach { put(it) } })
             .put("summary", r.summary ?: "")
         r.gadget?.let { o.put("gadget", it) }
+        r.continuesGadgetId?.let { o.put("continuesGadgetId", it) }
         r.problem?.let { o.put("problem", it) }
         val tmp = File(dir, "${r.id}.json.tmp")
         tmp.writeText(o.toString())

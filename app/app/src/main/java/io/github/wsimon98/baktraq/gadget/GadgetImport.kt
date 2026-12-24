@@ -25,7 +25,10 @@ object GadgetImport {
      * Decode [ogg] into a new library recording. On success the caller may delete [ogg]. If it cannot be
      * decoded, [ogg] is moved beside the library entry (which says so) rather than lost.
      */
-    fun import(ogg: File, title: String, startMs: Long, seconds: Long, bookmarksMs: List<Long>, ref: String): Result {
+    fun import(
+        ogg: File, title: String, startMs: Long, seconds: Long, bookmarksMs: List<Long>, ref: String,
+        continuesGadgetId: String? = null, durationMs: Long = seconds * 1000,
+    ): Result {
         val id = java.util.UUID.randomUUID().toString()
         val tmp = RecordingStore.newTempAudio(id)
         return try {
@@ -33,14 +36,15 @@ object GadgetImport {
             RecordingStore.commitAudio(id, tmp)
             val dur = samples * 1000 / RATE
             RecordingStore.save(Recording(id, title, startMs, dur, emptyList(),
-                bookmarksMs.filter { it in 0..dur }.distinct(), null, gadget = ref))
+                bookmarksMs.filter { it in 0..dur }.distinct(), null, gadget = ref, continuesGadgetId = continuesGadgetId))
             Result(id, true)
         } catch (t: Throwable) {
             tmp.delete()
             Log.w(TAG, "Gadget audio could not be opened: " + t.javaClass.simpleName)
             Files.move(ogg.toPath(), RecordingStore.oggFile(id).toPath(), StandardCopyOption.REPLACE_EXISTING)
-            RecordingStore.save(Recording(id, title, startMs, seconds * 1000, emptyList(),
-                bookmarksMs.filter { it in 0..seconds * 1000 }.distinct(), null, gadget = ref, problem = PROBLEM))
+            RecordingStore.save(Recording(id, title, startMs, durationMs, emptyList(),
+                bookmarksMs.filter { it in 0..durationMs }.distinct(), null, gadget = ref,
+                continuesGadgetId = continuesGadgetId, problem = PROBLEM))
             Result(id, false)
         }
     }

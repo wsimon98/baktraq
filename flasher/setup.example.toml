@@ -8,8 +8,10 @@ wifi_password = ""      # empty for an open network
 wifi2_name = ""
 wifi2_password = ""
 
-# Where the gadget sends recordings: the address the baktraq app shows under "Receive on this phone",
-# or your own server, for example "ws://192.168.1.50:8750/record/".
+# Where the gadget sends recordings:
+#   "auto"   the baktraq app on your phone ("Receive on this phone" switched on). The gadget finds the phone
+#            by itself when both are on the same Wi-Fi, or when the gadget is on the phone's hotspot.
+#   or the address of your own server, for example "ws://192.168.1.50:8750/record/".
 receiver = ""
 key = ""                # this gadget's key, from the app or from your server's config
 

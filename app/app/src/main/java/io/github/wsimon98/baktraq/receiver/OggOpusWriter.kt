@@ -141,12 +141,17 @@ class OggOpusWriter(
          * last page, and add an end-of-stream page if there is none. Returns the last granule position
          * (48 kHz samples), or -1 if the file has no valid Ogg pages at all.
          */
-        fun repair(file: File): Long {
+        fun repair(file: File): Long = repairInfo(file).samples
+
+        internal data class Repaired(val samples: Long, val packets: Long)
+
+        internal fun repairInfo(file: File): Repaired {
             RandomAccessFile(file, "rw").use { raf ->
                 val size = raf.length()
                 var pos = 0L
                 var goodEnd = 0L
                 var granule = -1L
+                var packets = 0L
                 var serial = 0
                 var seq = -1
                 var flags = 0
@@ -172,10 +177,11 @@ class OggOpusWriter(
                     if (g >= 0) granule = g
                     serial = le32(head, 14)
                     seq = le32(head, 18)
+                    if (seq >= 2) packets += lace.count { (it.toInt() and 0xff) < 255 }
                     pos += 27 + nseg + bodyLen
                     goodEnd = pos
                 }
-                if (seq < 0) return -1
+                if (seq < 0) return Repaired(-1, 0)
                 raf.setLength(goodEnd)
                 if (flags and FLAG_EOS == 0) {
                     val g = granule.coerceAtLeast(0)
@@ -188,7 +194,7 @@ class OggOpusWriter(
                     raf.seek(goodEnd)
                     raf.write(bytes)
                 }
-                return granule.coerceAtLeast(0)
+                return Repaired(granule.coerceAtLeast(0), packets)
             }
         }
 

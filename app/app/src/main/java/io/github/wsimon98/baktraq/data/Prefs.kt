@@ -129,6 +129,14 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("rx_port", 8750)
         set(v) = sp.edit().putInt("rx_port", v).apply()
 
+    val receiverServiceName: String
+        get() = sp.getString("rx_service_name", null) ?: run {
+            val chars = "abcdefghijklmnopqrstuvwxyz0123456789"
+            val name = "baktraq-" + (1..4).map { chars.random() }.joinToString("")
+            sp.edit().putString("rx_service_name", name).apply()
+            name
+        }
+
     /** The key the gadget must send. Made on first use. */
     val receiverKey: String
         get() = sp.getString("rx_key", null)?.takeIf { it.isNotBlank() } ?: newReceiverKey()

@@ -32,12 +32,12 @@ The phone app is also called **baktraq**. It sets the gadget up, keeps it connec
 
 | Folder | What | State |
 |---|---|---|
-| [app/](app/) | The Android app | runs on a phone and has received a recording from a real gadget; its screens are not checked by eye yet |
+| [app/](app/) | The Android app | runs on a phone and receives from a real gadget that finds it by itself; its screens are not checked by eye yet |
 | [flasher/](flasher/) | Puts firmware and your settings on the gadget, on Windows or Linux | used on a real gadget from Windows; Linux not yet |
-| [server/](server/) | The self-hosted receiver | received a recording from a real gadget; the rest tested with a pretend gadget and phone |
-| [firmware/](firmware/) | The gadget firmware | source is here; flashed and recording on one real gadget |
+| [server/](server/) | The self-hosted receiver | receives from a real gadget, also when it was stopped part-way through a recording; the rest tested with a pretend gadget and phone |
+| [firmware/](firmware/) | The gadget firmware | source is here; on one real gadget it records live, keeps recordings when nothing is in reach and sends them later; buttons and screen not yet tried by hand |
 | [branding/](branding/) | Icon and logo | |
 
 ## Status
 
-Early, but real: on 24 December 2026 one gadget was flashed with this firmware and recorded to both the server and the phone app. A lot is still untried (each folder's README says exactly what), there are no ready-made downloads yet, so today you build the firmware and the app yourself, and some pages under `docs/` still describe the plan.
+Early, but real: on 24 December 2026 one gadget was flashed with this firmware and recorded to both the server and the phone app, found the phone by itself, and kept recordings on its own storage whenever the receiver was out of reach, handing them over later. A lot is still untried (each folder's README says exactly what), there are no ready-made downloads yet, so today you build the firmware and the app yourself, and some pages under `docs/` still describe the plan.

@@ -1,33 +1,37 @@
 package io.github.wsimon98.baktraq.receiver
 
 import io.github.wsimon98.baktraq.util.Json
-import io.github.wsimon98.baktraq.util.int
+import io.github.wsimon98.baktraq.util.bool
 import io.github.wsimon98.baktraq.util.list
 import io.github.wsimon98.baktraq.util.long
 import io.github.wsimon98.baktraq.util.string
 import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.security.MessageDigest
+import java.util.UUID
 
-/** A recording the gadget finished (or that was closed for it). [bookmarks] are whole seconds from the start. */
+/** A recording the gadget finished (or that was closed for it). */
 class Finished(
     val id: String,
     val file: File,
     val seconds: Int,
-    val bookmarks: List<Int>,
+    val bookmarksMs: List<Long>,
     val startedAtMs: Long,
-    /** The small note kept beside the audio (start time, bookmarks). Delete it with the audio. */
     val note: File,
+    val continues: String? = null,
+    val durationMs: Long = seconds * 1000L,
 ) {
+    val bookmarks: List<Int> get() = bookmarksMs.map { (it / 1000).toInt() }
+
     /** Remove the received files once the recording is safely somewhere else. */
     fun cleanUp() { file.delete(); note.delete() }
 }
 
-/**
- * Receives recordings straight from the gadget, the same way the baktraq server does:
- * a websocket at /record/ with `Authorization: Bearer <key>`, Opus packets written at once to an Ogg Opus
- * file in [dir]. Callbacks come on connection threads and must return quickly.
- */
+data class LiveRecording(val seconds: Int, val bookmarks: Int, val madeEarlier: Boolean)
+
+/** Receives Opus packets over /record/ and writes each piece to an Ogg Opus file. */
 class RecordReceiver(
     private val dir: File,
     key: String,
@@ -38,38 +42,50 @@ class RecordReceiver(
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     interface Listener {
-        fun onStarted(id: String) {}
-        /** About once a second while audio comes in. */
-        fun onProgress(id: String, seconds: Int) {}
+        fun onLive(recordings: List<LiveRecording>, hasOpenSession: Boolean) {}
         fun onFinished(rec: Finished) {}
-        /** Shorter than [MIN_SECONDS]: thrown away. */
         fun onDropped(id: String, seconds: Int) {}
     }
 
-    private class Session(val id: String, val file: File, val note: File, val writer: OggOpusWriter, val startedAt: Long,
-                          val rate: Int) {
-        val marks = ArrayList<Int>()
-        var lastSeen = 0L
-        var sockets = 0
-        var lastReported = -1
+    private class Session(
+        val id: String, val file: File, val note: File, val arrived: Long, val rate: Int,
+        val past: HeldPackets.Entry, var numbered: Boolean, var endedAgoMs: Long?,
+    ) {
+        val continues = id.takeIf { past.next > 0 }
+        val marks = ArrayList<Long>()
+        val runs = ArrayList<List<Long>>()
+        var next = past.next
+        var packets = 0L
+        var lastSeen = arrived
+        var socket: WsConnection? = null
+        var writer: OggOpusWriter? = null
+        var finishingAt: Long? = null
+        val samples get() = writer?.granule ?: 0L
+        val seconds get() = (samples / 48_000).toInt()
+        val durationMs get() = samples / 48
     }
 
     private val keyHash = sha256(key)
     private val sessions = HashMap<String, Session>()
     private val lock = Object()
+    private lateinit var held: HeldPackets
     private var server: WsServer? = null
     @Volatile private var running = false
     private var reaper: Thread? = null
+    private var lastLive = emptyList<LiveRecording>()
+    private var hadOpenSession = false
 
     val localPort: Int get() = server?.localPort ?: -1
 
     /** Starts listening. Throws an IOException if the port cannot be opened. */
     fun start() {
         dir.mkdirs()
+        checkpointLeftovers(dir)
+        held = HeldPackets(dir)
         val s = WsServer(port, ::decide, bind)
-        s.start()
-        server = s
         running = true
+        try { s.start() } catch (e: IOException) { running = false; throw e }
+        server = s
         reaper = Thread({
             while (running) {
                 try { Thread.sleep((idleFinishMs / 4).coerceIn(50, 30_000)) } catch (_: InterruptedException) { break }
@@ -84,14 +100,10 @@ class RecordReceiver(
         reaper?.interrupt()
         server?.stop()
         server = null
-        val open = synchronized(lock) { sessions.values.toList() }
-        open.forEach { finish(it) }
+        synchronized(lock) {
+            sessions.values.toList().forEach { runCatching { finish(it, now()) } }
+        }
     }
-
-    /** Recordings open right now, with their length in seconds. */
-    fun live(): Map<String, Int> = synchronized(lock) { sessions.mapValues { it.value.writer.seconds.toInt() } }
-
-    // ------------------------------------------------------------ HTTP
 
     private fun decide(req: HttpRequest): Decision {
         val path = req.path
@@ -108,21 +120,31 @@ class RecordReceiver(
         return Decision.Accept(Connection())
     }
 
-    // ------------------------------------------------------------ one gadget connection
-
     private inner class Connection : WsListener {
-        var session: Session? = null
+        private var session: Session? = null
+        private var cursor = 0L
+        private var got = 0L
 
         override fun onText(ws: WsConnection, text: String) {
+            val arrived = now()
             val msg = Json.obj(text) ?: return
             when (msg.string("type")) {
                 "start" -> if (session == null) start(ws, msg)
-                "mark" -> session?.let { s -> synchronized(lock) { s.marks += s.writer.seconds.toInt(); saveNote(s) } }
-                "stop" -> session?.let { s ->
-                    session = null
-                    synchronized(lock) { s.sockets-- }
-                    val seconds = finish(s)
-                    runCatching { ws.sendText("{\"type\":\"saved\",\"seconds\":$seconds}") }
+                "mark" -> synchronized(lock) {
+                    val s = active(ws) ?: return
+                    s.lastSeen = arrived
+                    if (cursor < s.next) return
+                    val mark = if (s.numbered) s.durationMs else s.seconds * 1000L
+                    if (!s.numbered || s.marks.lastOrNull() != mark) s.marks += mark
+                    if (s.writer != null) runCatching { saveNote(s) }
+                    publishLive()
+                }
+                "stop" -> {
+                    val seconds = synchronized(lock) {
+                        val s = active(ws) ?: return
+                        finish(s, arrived)
+                    }
+                    ws.sendText("{\"type\":\"saved\",\"seconds\":$seconds}")
                     ws.close()
                 }
             }
@@ -130,121 +152,228 @@ class RecordReceiver(
 
         private fun start(ws: WsConnection, msg: Map<String, Any?>) {
             val id = msg.string("id")
-            if (!ID_RE.matches(id)) { ws.close(1008); return }
-            val rate = msg.int("sample_rate").takeIf { it in RATES } ?: 16_000
-            // A reconnect can arrive before the old connection has been read to its end; give it a moment
-            // so every packet it carried is counted first.
-            val waitUntil = now() + 2_000
-            while (synchronized(lock) { sessions[id]?.sockets ?: 0 } > 0 && now() < waitUntil) Thread.sleep(20)
-            var started = false
-            val s = synchronized(lock) {
-                val found = sessions[id] ?: if (sessions.size >= MAX_LIVE) null else {
-                    val t = now()
-                    val base = "${id}_$t"
-                    val file = File(dir, "$base.ogg")
-                    Session(id, file, File(dir, "$base.json"), OggOpusWriter(file, rate), t, rate).also {
-                        sessions[id] = it
-                        saveNote(it)
-                        started = true
-                    }
+            val from = (msg["from"] as? Long)?.takeIf { it in 0 until Long.MAX_VALUE }
+            if (!ID_RE.matches(id) || (msg.containsKey("from") && from == null)) { ws.close(1008); return }
+            val rate = msg.long("sample_rate").toInt().takeIf { it in RATES } ?: 16_000
+            val endedAgoMs = (msg["ended_ago"] as? Number)?.toDouble()
+                ?.takeIf { it.isFinite() && it >= 0 && it < Long.MAX_VALUE / 2000.0 }?.let { (it * 1000).toLong() }
+
+            val reply = synchronized(lock) {
+                // Let the old socket finish reading its buffered packets before taking over.
+                val deadline = System.nanoTime() + 2_000_000_000L
+                while (running && sessions[id]?.socket != null) {
+                    val leftMs = (deadline - System.nanoTime()) / 1_000_000
+                    if (leftMs <= 0) break
+                    lock.wait(leftMs)
                 }
-                found?.also { it.sockets++; it.lastSeen = now() }
+                if (!running) return@synchronized null
+                sessions[id]?.let { s -> s.finishingAt?.let { finish(s, it) } }
+                val s = sessions[id] ?: if (sessions.size >= MAX_LIVE) return@synchronized null else {
+                    val t = now()
+                    val base = "${id}_${t}_${UUID.randomUUID()}"
+                    Session(id, File(dir, "$base.ogg"), File(dir, "$base.json"), t, rate, held[id],
+                        from != null || endedAgoMs != null, endedAgoMs).also { sessions[id] = it }
+                }
+                s.socket?.abort()
+                s.socket = ws
+                s.lastSeen = now()
+                session = s
+                cursor = from ?: s.next
+                s.numbered = s.numbered || from != null || endedAgoMs != null
+                if (endedAgoMs != null && s.endedAgoMs != endedAgoMs) {
+                    s.endedAgoMs = endedAgoMs
+                    if (s.writer != null) runCatching { saveNote(s) }
+                }
+                publishLive()
+                val seconds = if (from == null && endedAgoMs == null) s.seconds
+                    else (s.past.samples + s.samples) / 48_000
+                "{\"type\":\"recording\",\"id\":\"$id\",\"seconds\":$seconds,\"packets\":${s.next}}"
             }
-            if (s == null) { ws.close(1013); return }
-            session = s
-            if (started) listener.onStarted(id)
-            runCatching { ws.sendText("{\"type\":\"recording\",\"id\":\"$id\",\"seconds\":${s.writer.seconds.toInt()}}") }
+            if (reply == null) ws.close(1013) else ws.sendText(reply)
         }
 
         override fun onBinary(ws: WsConnection, data: ByteArray) {
-            val s = session ?: return
-            var report = -1
-            synchronized(lock) {
-                if (sessions[s.id] !== s) return
-                if (s.writer.seconds < MAX_SECONDS) s.writer.write(data)
+            val have = synchronized(lock) { take(ws, data) }
+            // Tell the gadget what is safely here; it keeps everything else until it hears so.
+            if (have >= 0) runCatching { ws.sendText("{\"type\":\"have\",\"packets\":$have}") }
+        }
+
+        /** Returns the number of packets held when it is time to tell the gadget, else -1. Call with the lock. */
+        private fun take(ws: WsConnection, data: ByteArray): Long {
+            run {
+                val s = active(ws) ?: return -1
                 s.lastSeen = now()
-                val sec = s.writer.seconds.toInt()
-                if (sec != s.lastReported) { s.lastReported = sec; report = sec }
+                got++
+                val tell = s.numbered && got % HAVE_EVERY == 0L
+                // The cursor belongs to this socket. Skipping a replay never advances the held count.
+                if (cursor < s.next) { cursor++; return if (tell) s.next else -1 }
+                val samples = opusSamples48k(data)
+                if (samples <= 0 || data.size > OggOpusWriter.MAX_PACKET) {
+                    // Not audio we can keep. It still has its number: count it and carry on, so the gadget
+                    // is never asked for it again (closing here would make it send the same packet forever).
+                    if (s.numbered) { cursor++; s.next = cursor }
+                    return -1
+                }
+                if (s.samples + samples > MAX_SAMPLES) {
+                    if (s.numbered) {
+                        finish(s, s.lastSeen)
+                        // No saved reply. The gadget can replay the rest into a new piece.
+                        ws.close(1008)
+                    }
+                    return -1
+                }
+                if (s.writer == null || cursor > s.next) {
+                    s.runs += listOf(s.packets, cursor)
+                    try { saveNote(s) } catch (e: IOException) {
+                        s.runs.removeAt(s.runs.lastIndex)
+                        throw e
+                    }
+                }
+                val writer = s.writer ?: OggOpusWriter(s.file, s.rate, now = now).also { s.writer = it }
+                val previousSeconds = s.seconds
+                writer.write(data)
+                s.packets++
+                cursor++
+                s.next = cursor
+                if (s.seconds != previousSeconds) publishLive()
+                if (!tell) return -1
+                runCatching { writer.flush() }
+                return s.next
             }
-            if (report >= 0) listener.onProgress(s.id, report)
         }
 
         override fun onClose(ws: WsConnection) {
-            val s = session ?: return
-            session = null
             synchronized(lock) {
-                s.sockets--
-                s.lastSeen = now()
-                if (sessions[s.id] === s) runCatching { s.writer.flush() }
+                val s = session ?: return
+                session = null
+                if (s.socket !== ws) return
+                s.socket = null
+                if (!s.numbered) s.lastSeen = now()
+                if (s.finishingAt == null) runCatching { s.writer?.flush() }
+                lock.notifyAll()
+                publishLive()
+            }
+        }
+
+        private fun active(ws: WsConnection): Session? =
+            session?.takeIf { running && it.socket === ws && it.finishingAt == null }
+    }
+
+    private fun publishLive() {
+        runCatching {
+            val live = sessions.values.filter { it.socket != null && it.finishingAt == null }.map {
+                LiveRecording(it.seconds, it.marks.size, it.endedAgoMs != null)
+            }
+            val hasOpenSession = sessions.isNotEmpty()
+            if (lastLive != live || hadOpenSession != hasOpenSession) {
+                lastLive = live
+                hadOpenSession = hasOpenSession
+                listener.onLive(live, hasOpenSession)
             }
         }
     }
 
-    // ------------------------------------------------------------ sessions
-
-    private fun reap() {
+    private fun reap() = synchronized(lock) {
         val t = now()
-        val idle = synchronized(lock) { sessions.values.filter { it.sockets <= 0 && t - it.lastSeen >= idleFinishMs } }
-        idle.forEach { finish(it) }
+        sessions.values.filter { (it.socket == null || it.numbered) && t - it.lastSeen >= idleFinishMs }
+            .forEach { s ->
+                runCatching { finish(s, s.lastSeen) }
+                s.socket?.abort()
+            }
     }
 
-    /** Close a recording: keep it if it is long enough, else throw it away. Returns its length in seconds. */
-    private fun finish(s: Session): Int {
-        val marks: List<Int>
-        synchronized(lock) {
-            if (sessions[s.id] !== s) return s.writer.seconds.toInt()
-            sessions.remove(s.id)
-            runCatching { s.writer.close() }
-            marks = s.marks.toList()
-        }
-        val seconds = s.writer.seconds.toInt()
-        if (seconds < MIN_SECONDS) {
-            s.file.delete(); s.note.delete()
-            listener.onDropped(s.id, seconds)
+    private fun finish(s: Session, endedAt: Long): Int {
+        val finishedAt = s.finishingAt ?: endedAt.also { s.finishingAt = it }
+        s.writer?.close()
+        val keep = s.packets > 0 && (s.numbered || s.seconds >= MIN_SECONDS)
+        val started = s.endedAgoMs?.let { finishedAt - it - s.durationMs } ?: s.arrived
+        if (keep) {
+            RandomAccessFile(s.file, "rw").use { it.fd.sync() }
+            saveNote(s, started)
+            // Keep the runs in the note until the durable audio is reflected in the history.
+            held.save(s.id, HeldPackets.Entry(s.next, s.past.samples + s.samples))
+            writeNote(s.note, noteFields(s, started))
         } else {
-            listener.onFinished(Finished(s.id, s.file, seconds, marks, s.startedAt, s.note))
+            s.file.delete()
+            s.note.delete()
         }
-        return seconds
+        sessions.remove(s.id)
+        lock.notifyAll()
+        publishLive()
+        if (keep) listener.onFinished(Finished(s.id, s.file, s.seconds, s.marks.toList(), started, s.note, s.continues, s.durationMs))
+        else if (s.packets > 0 || !s.numbered) listener.onDropped(s.id, s.seconds)
+        return if (s.numbered) ((s.past.samples + s.samples) / 48_000).toInt() else s.seconds
     }
 
-    private fun saveNote(s: Session) {
-        val text = Json.write(mapOf("id" to s.id, "started" to s.startedAt, "rate" to s.rate, "marks" to s.marks))
-        runCatching {
-            val tmp = File(s.note.path + ".tmp")
-            tmp.writeText(text)
-            if (!tmp.renameTo(s.note)) { s.note.delete(); tmp.renameTo(s.note) }
-        }
-    }
+    private fun noteFields(s: Session, started: Long?) = mapOf(
+        "id" to s.id, "started" to (started ?: s.arrived), "rate" to s.rate,
+        "marks_ms" to s.marks, "continues" to s.continues, "numbered" to s.numbered,
+        "ended_ago_ms" to s.endedAgoMs, "time_fixed" to (started != null),
+    )
+
+    private fun saveNote(s: Session, started: Long? = null) =
+        writeNote(s.note, noteFields(s, started) + mapOf("runs" to s.runs, "past_samples" to s.past.samples))
 
     companion object {
         const val MIN_SECONDS = 2
         const val MAX_LIVE = 4
-        const val MAX_SECONDS = 6 * 3600.0
+        /** Packets between two "have" messages to the gadget (1.5 seconds of audio). */
+        const val HAVE_EVERY = 25
+        private const val MAX_SAMPLES = 6 * 3600L * 48_000
         const val BAD_KEY_DELAY_MS = 1_000L
         val ID_RE = Regex("^[0-9a-f]{8,32}$")
         val RATES = setOf(8_000, 12_000, 16_000, 24_000, 48_000)
 
-        /** Received files left in [dir] (by a crash, or a conversion that never ran). Cheap: only lists names. */
         fun leftovers(dir: File): List<File> =
             dir.listFiles { f -> f.isFile && f.name.endsWith(".ogg") }.orEmpty().sortedBy { it.name }
 
-        /**
-         * Make a leftover file usable again: repair its end and read its note. Returns null, deleting it,
-         * if it is too short or unreadable. Never call this on a file a running receiver is writing.
-         */
-        fun recover(file: File): Finished? {
-            val base = file.name.removeSuffix(".ogg")
-            val note = File(file.parentFile, "$base.json")
-            val granule = runCatching { OggOpusWriter.repair(file) }.getOrDefault(-1L)
-            val seconds = (granule.coerceAtLeast(0) / 48_000).toInt()
-            if (granule < 0 || seconds < MIN_SECONDS) { file.delete(); note.delete(); return null }
-            val meta = runCatching { Json.obj(note.readText()) }.getOrNull()
-            val id = meta?.string("id")?.takeIf { ID_RE.matches(it) } ?: base.substringBefore('_')
-            val started = meta?.long("started")?.takeIf { it > 0 }
-                ?: base.substringAfter('_', "").toLongOrNull() ?: (file.lastModified() - seconds * 1000L)
-            val marks = meta?.list("marks")?.mapNotNull { (it as? Number)?.toInt() }.orEmpty()
-            return Finished(id, file, seconds, marks, started, note)
+        /** Count only complete, checked Ogg pages before a crash leftover can leave the inbox. */
+        fun checkpointLeftovers(dir: File) {
+            val held = HeldPackets(dir)
+            leftovers(dir).sortedBy { it.lastModified() }.forEach { file ->
+                val note = File(dir, file.nameWithoutExtension + ".json")
+                val fields = readNote(note) ?: return@forEach
+                if (!fields.containsKey("runs")) return@forEach
+                val id = fields.string("id")
+                if (!ID_RE.matches(id)) return@forEach
+                val modified = file.lastModified()
+                val info = runCatching { OggOpusWriter.repairInfo(file) }.getOrNull() ?: return@forEach
+                val next = nextRecoveredPacket(fields, info.packets)
+                if (next != null && (fields.bool("numbered") || info.samples >= MIN_SECONDS * 48_000L)) {
+                    RandomAccessFile(file, "rw").use { it.fd.sync() }
+                    held.save(id, HeldPackets.Entry(next, fields.long("past_samples") + info.samples))
+                    val started = recoveredStart(fields, modified, info.samples / 48)
+                    writeNote(note, (fields - "runs" - "past_samples") +
+                        mapOf("started" to started, "time_fixed" to true))
+                }
+            }
         }
+
+        /** Repair a leftover file and its note. Never call this on a file a receiver is writing. */
+        fun recover(file: File): Finished? {
+            val base = file.nameWithoutExtension
+            val note = File(file.parentFile, "$base.json")
+            val meta = readNote(note).orEmpty()
+            val modified = file.lastModified()
+            val granule = runCatching { OggOpusWriter.repair(file) }.getOrDefault(-1L)
+            val durationMs = granule / 48
+            val seconds = (durationMs / 1000).toInt()
+            if (granule <= 0 || (!meta.bool("numbered") && seconds < MIN_SECONDS)) {
+                file.delete(); note.delete(); return null
+            }
+            val id = meta.string("id").takeIf { ID_RE.matches(it) } ?: base.substringBefore('_')
+            val started = recoveredStart(meta, modified, durationMs)
+                ?: base.substringAfter('_', "").substringBefore('_').toLongOrNull() ?: (modified - durationMs)
+            val marks = if (meta.containsKey("marks_ms")) meta.list("marks_ms").mapNotNull { (it as? Number)?.toLong() }
+                else meta.list("marks").mapNotNull { (it as? Number)?.toLong()?.times(1000) }
+            return Finished(id, file, seconds, marks.filter { it in 0..durationMs }, started, note,
+                meta.string("continues").takeIf { ID_RE.matches(it) }, durationMs)
+        }
+
+        private fun recoveredStart(fields: Map<String, Any?>, modified: Long, durationMs: Long): Long? =
+            if (!fields.bool("time_fixed") && fields["ended_ago_ms"] is Long)
+                modified - fields.long("ended_ago_ms") - durationMs
+            else fields["started"] as? Long
 
         private fun sha256(s: String): ByteArray = MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8))
     }

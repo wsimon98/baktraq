@@ -322,8 +322,9 @@ def load_setup(path):
         raise Problem("wifi2_name is set but wifi_name is empty: fill in the first network first.")
     if len(wifi2.encode()) > 32 or (password2 and not 8 <= len(password2.encode()) <= 63) or (password2 and not wifi2):
         raise Problem("The second network is not right: a name of up to 32 characters, a password of 8 to 63 or empty.")
-    if receiver and not re.match(r"^wss?://[^\s/]+(/\S*)?$", receiver):
-        raise Problem("receiver must look like ws://192.168.1.50:8750/record/ (ws:// or wss://).")
+    if receiver and receiver != "auto" and not re.match(r"^wss?://[^\s/]+(/\S*)?$", receiver):
+        raise Problem('receiver must be "auto" (find the phone app by itself) or look like '
+                      "ws://192.168.1.50:8750/record/ (ws:// or wss://).")
     if len(receiver) > 240 or len(key) > 190 or re.search(r"\s", key):
         raise Problem("receiver or key is too long, or the key has a space in it.")
     if key and not receiver:
@@ -358,7 +359,8 @@ def describe_setup(setup):
     if setup.get("wifi2_name"):
         said.append("second Wi-Fi \"%s\"" % setup["wifi2_name"])
     if setup["receiver"]:
-        said.append("receiver %s (%s)" % (setup["receiver"], "with a key" if setup["key"] else "no key"))
+        said.append("receiver %s (%s)" % ("found by itself" if setup["receiver"] == "auto" else setup["receiver"],
+                                           "with a key" if setup["key"] else "no key"))
     if setup["volume"] is not None:
         said.append("volume %d" % setup["volume"])
     return ", ".join(said)

@@ -9,6 +9,7 @@ import os
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -83,6 +84,16 @@ class FakeMail:
                 writer.write(b"250 ok\r\n")
             await writer.drain()
         writer.close()
+
+
+async def reply(ws, haves=None):
+    """The next answer that is not a "have"; those go into `haves`."""
+    while True:
+        msg = await ws.receive_json(timeout=5)
+        if msg.get("type") != "have":
+            return msg
+        if haves is not None:
+            haves.append(msg["packets"])
 
 
 class ReceiverTests(unittest.IsolatedAsyncioTestCase):
@@ -170,11 +181,11 @@ to = "me@example.com"
     async def record(self, rid="aabbccdd0011", packets=100, key=GADGET_KEY):
         async with self.ws(key) as ws:
             await ws.send_json({"type": "start", "id": rid, "sample_rate": 16000, "frame_ms": 60})
-            await ws.receive_json(timeout=5)
+            await reply(ws)
             for _ in range(packets):
                 await ws.send_bytes(PACKET)
             await ws.send_json({"type": "stop"})
-            return await ws.receive_json(timeout=5)
+            return await reply(ws)
 
     async def test_whole_path_with_a_dropped_connection(self):
         os.environ["BAKTRAQ_TRANSCRIBE_KEY"] = "test-transcribe-key"
@@ -183,7 +194,7 @@ to = "me@example.com"
         rid = "0123456789ab"
         async with self.ws() as ws:
             await ws.send_json({"type": "start", "id": rid, "sample_rate": 16000, "frame_ms": 60})
-            self.assertEqual(await ws.receive_json(timeout=5), {"type": "recording", "id": rid, "seconds": 0})
+            self.assertEqual(await reply(ws), {"type": "recording", "id": rid, "seconds": 0, "packets": 0})
             for _ in range(100):
                 await ws.send_bytes(PACKET)
             await ws.send_json({"type": "mark"})
@@ -191,11 +202,11 @@ to = "me@example.com"
         # the connection is gone; the gadget comes back with the same id
         async with self.ws() as ws:
             await ws.send_json({"type": "start", "id": rid, "sample_rate": 16000, "frame_ms": 60})
-            self.assertEqual(await ws.receive_json(timeout=5), {"type": "recording", "id": rid, "seconds": 6})
+            self.assertEqual(await reply(ws), {"type": "recording", "id": rid, "seconds": 6, "packets": 100})
             for _ in range(100):
                 await ws.send_bytes(PACKET)
             await ws.send_json({"type": "stop"})
-            self.assertEqual(await ws.receive_json(timeout=5), {"type": "saved", "seconds": 12})
+            self.assertEqual(await reply(ws), {"type": "saved", "seconds": 12})
 
         audio = next(self.folder.glob("*_%s.ogg" % rid))
         packets, granule, flags = read_ogg(audio)
@@ -251,7 +262,7 @@ to = "me@example.com"
         rid = "feedfacecafe"
         async with self.ws(GADGET_KEY) as first:
             await first.send_json({"type": "start", "id": rid})
-            await first.receive_json(timeout=5)
+            await reply(first)
             for _ in range(50):
                 await first.send_bytes(PACKET)
             async with self.ws(OTHER_KEY) as second:
@@ -259,7 +270,7 @@ to = "me@example.com"
                 msg = await second.receive(timeout=5)
                 self.assertNotEqual(getattr(msg, "data", None) and "recording" in str(msg.data), True)
             await first.send_json({"type": "stop"})
-            self.assertEqual((await first.receive_json(timeout=5))["seconds"], 3)
+            self.assertEqual((await reply(first))["seconds"], 3)
 
     async def test_too_short_is_dropped_and_bad_id_refused(self):
         await self.start()
@@ -302,7 +313,7 @@ to = "me@example.com"
         await self.start()
         async with self.ws() as ws:
             await ws.send_json({"type": "start", "id": "abcdef012345"})
-            await ws.receive_json(timeout=5)
+            await reply(ws)
             for _ in range(100):
                 await ws.send_bytes(PACKET)
             await asyncio.sleep(0.2)
@@ -322,6 +333,115 @@ to = "me@example.com"
 
     # ---- the phone app -----------------------------------------------------------------------------------------
     APP = {"Authorization": "Bearer " + APP_KEY}
+
+    # ---- version 2: packet numbers, pieces, recorded earlier ----------------------------------------------------------
+    async def send(self, rid, first, count, stop=True, marks_at=(), tag=0, **extra):
+        """Connect, say where we start, send `count` numbered packets; returns (answer to start, answer to stop)."""
+        async with self.ws() as ws:
+            await ws.send_json({"type": "start", "id": rid, "sample_rate": 16000, "frame_ms": 60, "from": first, **extra})
+            hello = await reply(ws)
+            for n in range(first, first + count):
+                if n in marks_at:
+                    await ws.send_json({"type": "mark"})
+                await ws.send_bytes(bytes([0x58]) + struct.pack("<IB", n, tag) + b"\x00" * 15)
+            if not stop:
+                await asyncio.sleep(0.2)
+                return hello, None
+            await ws.send_json({"type": "stop"})
+            return hello, await reply(ws)
+
+    def numbers(self, audio):
+        return [struct.unpack("<I", p[1:5])[0] for p in read_ogg(audio)[0][2:]]
+
+    async def test_sending_the_whole_recording_again_doubles_nothing(self):
+        await self.start(transcribe=False)
+        rid = "00aa11bb22cc33dd"
+        hello, saved = await self.send(rid, 0, 100, marks_at={50})
+        self.assertEqual((hello["packets"], saved), (0, {"type": "saved", "seconds": 6}))
+        hello, saved = await self.send(rid, 0, 100, marks_at={50})      # the gadget never saw "saved"
+        self.assertEqual((hello["packets"], saved["type"]), (100, "saved"))
+        self.assertEqual(len(list(self.folder.glob("*.ogg"))), 1)
+        self.assertEqual(self.numbers(next(self.folder.glob("*.ogg"))), list(range(100)))
+        meta = self.metas()[0]
+        self.assertEqual((meta["marks"], meta["rid"], meta["from"], meta["packets"]), ([3], rid, 0, 100))
+
+    async def test_reconnect_with_an_overlap_and_with_a_gap(self):
+        await self.start(transcribe=False)
+        rid = "00aa11bb22cc33ee"
+        await self.send(rid, 0, 100, stop=False, marks_at={90})
+        hello, _ = await self.send(rid, 70, 60, stop=False, marks_at={90, 120})   # 70..99 again, then 100..129
+        self.assertEqual(hello["packets"], 100)
+        hello, saved = await self.send(rid, 150, 50)                              # 130..149 never arrive
+        self.assertEqual((hello["packets"], saved), (130, {"type": "saved", "seconds": 10}))
+        self.assertEqual(self.numbers(next(self.folder.glob("*.ogg"))), list(range(130)) + list(range(150, 200)))
+        self.assertEqual(self.metas()[0]["marks"], [5, 7], "the bookmark inside the repeated part is not doubled")
+
+    async def test_a_finished_recording_is_continued_as_a_new_piece(self):
+        await self.start(transcribe=False)
+        rid = "00aa11bb22cc33ff"
+        await self.send(rid, 0, 100, stop=False)
+        await self.wait_for(lambda: len(self.metas()) == 1)          # the gadget stayed away: finished by itself
+        # the rest was kept on the gadget and comes later, starting a little before where the connection broke
+        hello, _ = await self.send(rid, 80, 70, stop=False, tag=1)   # ... and this upload breaks off half-way
+        self.assertEqual(hello["packets"], 100)
+        await self.wait_for(lambda: len(self.metas()) == 2)
+        hello, saved = await self.send(rid, 80, 220, marks_at={200}, ended_ago=3600, tag=2)   # sent again from its beginning
+        self.assertEqual((hello["packets"], saved), (150, {"type": "saved", "seconds": 9}))
+        await self.wait_for(lambda: len(self.metas()) == 3)
+        pieces = sorted(self.metas(), key=lambda m: m["from"])
+        self.assertEqual([(m["from"], m["packets"], m.get("continues")) for m in pieces], [(0, 100, None), (100, 50, rid), (150, 150, rid)])
+        self.assertEqual(len({m["id"] for m in pieces}), 3)
+        got = []
+        for m in pieces:
+            got += self.numbers(self.folder / m["audio"])
+        self.assertEqual(got, list(range(300)), "nothing lost, nothing twice, over three pieces")
+        self.assertEqual(pieces[2]["marks"], [3])
+        self.assertAlmostEqual(pieces[2]["started"], time.time() - 3600 - 9, delta=5)
+        # everything once more: nothing new, so no fourth piece
+        hello, saved = await self.send(rid, 80, 220)
+        self.assertEqual((hello["packets"], saved["type"]), (300, "saved"))
+        self.assertEqual(len(list(self.folder.glob("*.ogg"))), 3)
+
+    async def test_what_is_held_is_remembered_over_a_restart(self):
+        await self.start(transcribe=False)
+        rid = "00aa11bb22cc3300"
+        await self.send(rid, 0, 100)
+        fresh = bs.Receiver(self.cfg)
+        self.assertEqual(fresh.held, {rid: 100})
+
+    async def test_says_what_it_holds_while_audio_comes_in(self):
+        await self.start(transcribe=False)
+        rid = "00aa11bb22cc4400"
+        async with self.ws() as ws:
+            await ws.send_json({"type": "start", "id": rid, "sample_rate": 16000, "frame_ms": 60, "from": 0})
+            haves = []
+            await reply(ws, haves)
+            for n in range(60):
+                await ws.send_bytes(bytes([0x58]) + struct.pack("<IB", n, 0) + b"\x00" * 15)
+            await ws.send_json({"type": "stop"})
+            self.assertEqual((await reply(ws, haves))["type"], "saved")
+            self.assertEqual(haves, [25, 50])
+        # Sent again from the start with twenty more: nothing below 60 is taken twice, and it says so.
+        async with self.ws() as ws:
+            await ws.send_json({"type": "start", "id": rid, "sample_rate": 16000, "frame_ms": 60, "from": 0})
+            haves = []
+            self.assertEqual((await reply(ws, haves))["packets"], 60)
+            for n in range(80):
+                await ws.send_bytes(bytes([0x58]) + struct.pack("<IB", n, 0) + b"\x00" * 15)
+            await ws.send_json({"type": "stop"})
+            await reply(ws, haves)
+            self.assertEqual(haves, [60, 60, 75])
+
+    async def test_a_stopping_server_hangs_up_at_once(self):
+        await self.start(transcribe=False)
+        async with self.ws() as ws:
+            await ws.send_json({"type": "start", "id": "00aa11bb22cc5500", "sample_rate": 16000, "frame_ms": 60, "from": 0})
+            await reply(ws)
+            await self.server.app.shutdown()
+            msg = await ws.receive(timeout=5)
+            self.assertIn(msg.type, (bs.WSMsgType.CLOSE, bs.WSMsgType.CLOSING, bs.WSMsgType.CLOSED))
+            self.assertEqual(ws.close_code, 1001)
+
 
     async def upload(self, audio=b"A" * 5000, name="talk.m4a", headers=None, **fields):
         form = FormData()
@@ -408,7 +528,7 @@ to = "me@example.com"
                                              {"name": "second", "seen_seconds_ago": None, "recording": None}])
         async with self.ws() as ws:
             await ws.send_json({"type": "start", "id": "c0ffee001122"})
-            await ws.receive_json(timeout=5)
+            await reply(ws)
             for _ in range(60):
                 await ws.send_bytes(PACKET)
             await asyncio.sleep(0.2)
@@ -420,7 +540,7 @@ to = "me@example.com"
             _, listing = await self.get("/api/recordings")
             self.assertEqual(listing["recording_now"], [{"id": "c0ffee001122", "gadget": "pocket", "seconds": 3}])
             await ws.send_json({"type": "stop"})
-            await ws.receive_json(timeout=5)
+            await reply(ws)
         _, status = await self.get("/api/status")
         self.assertIsNone(status["gadgets"][0]["recording"])
         self.assertEqual((await self.get("/api/status", headers={}))[0], 401)

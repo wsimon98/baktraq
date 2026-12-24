@@ -5,6 +5,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PatternMatcher
@@ -12,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -32,12 +34,14 @@ import androidx.compose.ui.unit.sp
 import io.github.wsimon98.baktraq.data.Prefs
 import io.github.wsimon98.baktraq.gadget.AccessPoint
 import io.github.wsimon98.baktraq.gadget.GadgetSetup
+import io.github.wsimon98.baktraq.gadget.ReceiverConfig
 import io.github.wsimon98.baktraq.net.UnreachableException
 import io.github.wsimon98.baktraq.pickup.GadgetPickup
 import io.github.wsimon98.baktraq.server.RecordingList
 import io.github.wsimon98.baktraq.server.ServerApi
 import io.github.wsimon98.baktraq.server.ServerRecording
 import io.github.wsimon98.baktraq.server.ServerStatus
+import io.github.wsimon98.baktraq.service.GadgetReceiver
 import io.github.wsimon98.baktraq.util.Fmt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -67,6 +71,16 @@ fun GadgetScreen(prefs: Prefs, go: (Screen) -> Unit) {
     var statusErr by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     val hasServer = remember { prefs.hasServerAddress() }
+    var receiverOn by remember { mutableStateOf(prefs.receiverOn) }
+    val notify = rememberPermission(Perms.notify, Perms.NOTIFY)
+
+    fun setReceiverOn(on: Boolean) {
+        if (on == receiverOn) return
+        receiverOn = on
+        prefs.receiverOn = on
+        if (on && Build.VERSION.SDK_INT >= 33 && !notify.granted && !notify.blocked) notify.request()
+        GadgetReceiver.apply(ctx)
+    }
 
     fun refresh() {
         if (!prefs.hasServerAddress()) { statusErr = NO_SERVER; return }
@@ -86,7 +100,7 @@ fun GadgetScreen(prefs: Prefs, go: (Screen) -> Unit) {
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 12.dp).verticalScroll(rememberScrollState())) {
         ScreenTitle("Gadget")
-        ReceiveOnPhoneCard(prefs)
+        ReceiveOnPhoneCard(prefs, receiverOn, notify, ::setReceiverOn)
         Spacer(Modifier.height(16.dp))
         if (hasServer) {
             StatusCard(status, statusErr, loading) { refresh() }
@@ -103,7 +117,7 @@ fun GadgetScreen(prefs: Prefs, go: (Screen) -> Unit) {
             }
         }
         Spacer(Modifier.height(26.dp))
-        WifiSetupSection()
+        WifiSetupSection(prefs) { setReceiverOn(true) }
         if (hasServer) {
             Spacer(Modifier.height(26.dp))
             GadgetRecordings(prefs, go)
@@ -156,9 +170,12 @@ private fun ago(s: Long): String = when {
 // ------------------------------------------------------------ 2. put the gadget on a Wi-Fi network
 
 private enum class Phase { IDLE, CONNECTING, CONNECTED }
+private enum class ReceiverChoice(val label: String) {
+    PHONE("This phone"), OTHER("Another receiver"), KEEP("Leave as it is"),
+}
 
 @Composable
-private fun WifiSetupSection() {
+private fun WifiSetupSection(prefs: Prefs, enableReceiver: () -> Unit) {
     val ctx = LocalContext.current
     val p = Bk.colors
     val scope = rememberCoroutineScope()
@@ -176,6 +193,24 @@ private fun WifiSetupSection() {
     var showPw by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var refused by remember { mutableStateOf(false) }
+    var receiver by remember { mutableStateOf(ReceiverChoice.PHONE) }
+    var receiverAddress by remember { mutableStateOf("") }
+    var receiverKey by remember { mutableStateOf("") }
+    var config by remember { mutableStateOf<ReceiverConfig?>(null) }
+    var configError by remember { mutableStateOf(false) }
+    val address = receiverAddress.trim()
+    val validAddress = address.startsWith("ws://") && address.length > 5 ||
+        address.startsWith("wss://") && address.length > 6
+
+    LaunchedEffect(net, receiver) {
+        config = null
+        configError = false
+        val network = net ?: return@LaunchedEffect
+        if (receiver != ReceiverChoice.KEEP) return@LaunchedEffect
+        val result = withContext(Dispatchers.IO) { runCatching { GadgetSetup.config(network) } }
+        config = result.getOrNull()
+        configError = result.isFailure
+    }
 
     fun release() {
         callback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
@@ -298,12 +333,73 @@ private fun WifiSetupSection() {
             trailingIcon = { TextButton({ showPw = !showPw }) { Text(if (showPw) "Hide" else "Show", color = p.text2, fontSize = 14.sp) } },
             colors = fieldColors(), shape = RoundedCornerShape(12.dp),
         )
+        Spacer(Modifier.height(12.dp))
+        SectionLabel("Where the gadget sends recordings")
+        Column(Modifier.selectableGroup()) {
+            ReceiverChoice.entries.forEach { choice ->
+                val selected = receiver == choice
+                Row(Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp)
+                    .selectable(selected = selected, enabled = !busy, role = Role.RadioButton) { receiver = choice },
+                    verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected, onClick = null, enabled = !busy)
+                    Spacer(Modifier.width(10.dp))
+                    Text(choice.label, color = p.ink, fontSize = 15.sp)
+                }
+            }
+        }
+        when (receiver) {
+            ReceiverChoice.PHONE -> Unit
+            ReceiverChoice.OTHER -> {
+                OutlinedTextField(receiverAddress, { receiverAddress = it }, Modifier.fillMaxWidth(),
+                    label = { Text("Receiver address") }, singleLine = true, enabled = !busy,
+                    isError = address.isNotEmpty() && !validAddress,
+                    supportingText = { Text("Start with ws:// or wss://") }, colors = fieldColors())
+                OutlinedTextField(receiverKey, { receiverKey = it }, Modifier.fillMaxWidth(),
+                    label = { Text("Gadget key") }, singleLine = true, enabled = !busy,
+                    supportingText = { Text("Leave blank to keep the current key") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), colors = fieldColors())
+            }
+            ReceiverChoice.KEEP -> {
+                val current = config
+                if (current != null) {
+                    StatusRow("Receiver", when (current.address) {
+                        "auto" -> "Finds the phone"
+                        "" -> "Nothing set"
+                        else -> current.address
+                    })
+                    StatusRow("Gadget key", if (current.keySet) "Set" else "Not set")
+                } else {
+                    Text(if (configError) "Could not read the receiver settings" else "Reading receiver settings…",
+                        color = p.text2, fontSize = 14.sp)
+                }
+            }
+        }
         Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Pill(if (busy) "Trying…" else "Send to gadget", style = PillStyle.Primary, enabled = !busy && ssid.isNotBlank()) {
-                busy = true; note = "The gadget is trying \"$ssid\". This takes up to 15 seconds…"
-                val name = ssid.trim(); val pw = password
+            Pill(if (busy) "Trying…" else "Send to gadget", style = PillStyle.Primary,
+                enabled = !busy && ssid.isNotBlank() && (receiver != ReceiverChoice.OTHER || validAddress)) {
+                busy = true
+                val name = ssid.trim()
+                val pw = password
+                val choice = receiver
+                val url = if (choice == ReceiverChoice.PHONE) "auto" else address
+                val key = if (choice == ReceiverChoice.PHONE) prefs.receiverKey else receiverKey.takeIf { it.isNotBlank() }
                 scope.launch {
+                    if (choice != ReceiverChoice.KEEP) {
+                        note = "Saving the receiver on the gadget…"
+                        val err = withContext(Dispatchers.IO) {
+                            runCatching { GadgetSetup.setReceiver(n, url, key) }
+                                .getOrElse { "Could not save the receiver on the gadget." }
+                        }
+                        if (err != null) {
+                            note = err
+                            busy = false
+                            return@launch
+                        }
+                        if (choice == ReceiverChoice.PHONE) enableReceiver()
+                    }
+                    note = "The gadget is trying \"$name\". This can take a moment…"
                     val err = withContext(Dispatchers.IO) { runCatching { GadgetSetup.submit(n, name, pw) }.getOrElse { it.message ?: it.javaClass.simpleName } }
                     note = if (err == null) "The gadget joined \"$name\" and saved it." else "Did not work: $err"
                     busy = false

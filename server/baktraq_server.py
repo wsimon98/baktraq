@@ -5,11 +5,14 @@ as Markdown and can email it.
 
 The gadget's connection:  ws(s)://<this server>/record/     header  Authorization: Bearer <gadget key>
     text   {"type":"start","id":"<8-32 hex>","sample_rate":16000,"frame_ms":60}   first, and again after a reconnect
+           optional: "from": number of the first packet that follows; "ended_ago": seconds since the recording ended
     binary one Opus packet per message
     text   {"type":"mark"}       bookmark "now"
     text   {"type":"stop"}       finish; the server answers {"type":"saved","seconds":N}
-The server answers "start" with {"type":"recording","id":...,"seconds":<already held>}, so a gadget that lost
-its connection carries on with the same id and nothing is lost or doubled.
+The server answers "start" with {"type":"recording","id":...,"seconds":<in this file>,"packets":<held for this id>}
+and says {"type":"have","packets":N} every second or two while audio comes in: it holds every packet below N.
+Packets are numbered from 0 by the gadget. The server skips the ones it already holds, so sending again is always
+safe; a recording it has already finished is continued as a new piece. docs/protocol.md has the whole contract.
 
 Commands:  run [--config config.toml]   start the server
            check [--config ...]         read the config and say what is switched on (no keys shown)
@@ -34,11 +37,12 @@ from datetime import datetime
 from email.message import EmailMessage
 from pathlib import Path
 
-from aiohttp import ClientSession, ClientTimeout, FormData, WSMsgType, web
+from aiohttp import ClientSession, ClientTimeout, FormData, WSCloseCode, WSMsgType, web
 
 ID_RE = re.compile(r"^[0-9a-f]{8,32}$")
 MIN_SECONDS = 2
 MAX_LIVE_PER_GADGET = 4
+HAVE_EVERY = 25             # packets between two "have" messages (1.5 seconds of audio)
 MIN_KEY_LENGTH = 24
 RATES = (8000, 12000, 16000, 24000, 48000)
 UPLOAD_TYPES = (".m4a", ".mp3", ".wav", ".ogg", ".opus", ".webm", ".flac", ".mp4")
@@ -249,12 +253,29 @@ def parse_when(text):
         return None
 
 
+def piece_id(rid, first):
+    """The id of a recording's later piece: the gadget's id plus the number of the piece's first packet."""
+    joined = "%s%08x" % (rid, first)
+    return joined if len(joined) <= 32 else hashlib.sha256(joined.encode()).hexdigest()[:32]
+
+
 class Session:
-    def __init__(self, folder, rid, gadget, rate):
-        self.id, self.gadget, self.started = rid, gadget, time.time()
-        self.path = folder / ("%s_%s.ogg" % (time.strftime("%Y-%m-%d_%H%M%S", time.localtime(self.started)), rid))
+    """One piece of a gadget's recording being received. `first` is the number of its first packet."""
+
+    def __init__(self, folder, rid, gadget, rate, first=0):
+        self.rid, self.gadget, self.started = rid, gadget, time.time()
+        self.id = rid if first == 0 else piece_id(rid, first)
+        self.path = folder / ("%s_%s.ogg" % (time.strftime("%Y-%m-%d_%H%M%S", time.localtime(self.started)), self.id))
         self.ogg = OggOpus(self.path, rate)
         self.marks, self.last_seen, self.sockets = [], time.time(), 0
+        self.first, self.next, self.skip, self.ended_ago = first, first, 0, None
+
+    def take(self, packet):
+        if self.skip > 0:          # the gadget is sending again what we already hold
+            self.skip -= 1
+            return
+        self.ogg.write(packet)
+        self.next += 1
 
 
 class Receiver:
@@ -267,10 +288,19 @@ class Receiver:
         except OSError:
             pass
         self.sessions = {}
+        self.sockets = set()    # open gadget connections, closed at once when the server stops
         self.wake = asyncio.Event()
         self.next_try = {}
         self.seen = {}          # gadget name -> when it last talked to us (since this start)
         self.busy = set()       # recordings the worker is on right now
+        self.held = {}          # gadget recording id -> number of packets held, over all its finished pieces
+        for meta_path in self.folder.glob("*.json"):
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                rid, end = str(meta["rid"]), int(meta["from"]) + int(meta["packets"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            self.held[rid] = max(self.held.get(rid, 0), end)
         self.state_path = Path(cfg["server"]["data_dir"]) / "state.json"
         try:
             self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -329,12 +359,18 @@ class Receiver:
         await ws.prepare(request)
         max_seconds = float(self.cfg["server"]["max_hours"]) * 3600
         session = None
+        got = 0
+        self.sockets.add(ws)
         try:
             async for msg in ws:
                 if msg.type == WSMsgType.BINARY:
                     if session and session.ogg.seconds < max_seconds:
-                        session.ogg.write(msg.data)
+                        session.take(msg.data)
                         session.last_seen = self.seen[gadget] = time.time()
+                        got += 1
+                        if got % HAVE_EVERY == 0:      # tell the gadget what is safely here
+                            session.ogg.flush()
+                            await ws.send_json({"type": "have", "packets": session.next})
                 elif msg.type == WSMsgType.TEXT:
                     try:
                         data = json.loads(msg.data)
@@ -349,19 +385,31 @@ class Receiver:
                         if session is not None and session.gadget != gadget:
                             session = None
                             break
+                        first = data.get("from")
+                        first = first if isinstance(first, int) and not isinstance(first, bool) and 0 <= first < 2 ** 31 else None
                         if session is None:
                             if sum(1 for s in self.sessions.values() if s.gadget == gadget) >= MAX_LIVE_PER_GADGET:
                                 break
                             rate = data.get("sample_rate") if data.get("sample_rate") in RATES else 16000
-                            session = self.sessions[rid] = Session(self.folder, rid, gadget, rate)
-                            log("%s started %s" % (gadget, rid))
+                            held = self.held.get(rid, 0)       # from pieces of this recording finished earlier
+                            session = self.sessions[rid] = Session(self.folder, rid, gadget, rate, max(held, first or 0))
+                            log("%s started %s%s" % (gadget, rid, " (a later piece)" if held else ""))
                         else:
+                            held = session.next
                             log("%s resumed %s at %ds" % (gadget, rid, session.ogg.seconds))
+                        if first is not None:
+                            session.skip = max(0, held - first)
+                            session.next = max(held, first)    # packets between `held` and `first` are lost for good
+                        ago = data.get("ended_ago")
+                        if isinstance(ago, (int, float)) and not isinstance(ago, bool) and 0 <= ago < 10 * 365 * 86400:
+                            session.ended_ago = float(ago)
                         session.sockets += 1
                         session.last_seen = time.time()
-                        await ws.send_json({"type": "recording", "id": rid, "seconds": int(session.ogg.seconds)})
+                        await ws.send_json({"type": "recording", "id": rid, "seconds": int(session.ogg.seconds), "packets": held})
                     elif kind == "mark" and session:
-                        session.marks.append(int(session.ogg.seconds))
+                        at = int(session.ogg.seconds)
+                        if session.skip == 0 and at not in session.marks[-1:]:
+                            session.marks.append(at)
                     elif kind == "stop" and session:
                         seconds = self.finish(session)
                         await ws.send_json({"type": "saved", "seconds": seconds})
@@ -374,19 +422,27 @@ class Receiver:
                 session.sockets -= 1
                 session.last_seen = time.time()
                 session.ogg.flush()
+            self.sockets.discard(ws)
             await ws.close()
         return ws
 
     def finish(self, session):
-        self.sessions.pop(session.id, None)
+        self.sessions.pop(session.rid, None)
         session.ogg.close()
         seconds = int(session.ogg.seconds)
-        if seconds < MIN_SECONDS:
+        packets = session.next - session.first
+        self.held[session.rid] = max(self.held.get(session.rid, 0), session.next)
+        if packets == 0 or (seconds < MIN_SECONDS and session.first == 0):
+            # nothing new (the gadget sent again what we hold), or a first piece too short to be a recording
             session.path.unlink(missing_ok=True)
-            log("dropped %s: %ds is too short" % (session.id, seconds))
+            log("dropped %s: %s" % (session.id, "nothing new" if packets == 0 else "%ds is too short" % seconds))
             return seconds
-        self.write_meta(session.path, {"id": session.id, "source": "gadget", "gadget": session.gadget, "seconds": seconds,
-                                       "marks": session.marks, "started": int(session.started)})
+        started = session.started if session.ended_ago is None else time.time() - session.ended_ago - session.ogg.seconds
+        meta = {"id": session.id, "source": "gadget", "gadget": session.gadget, "seconds": seconds, "marks": session.marks,
+                "started": int(started), "rid": session.rid, "from": session.first, "packets": packets}
+        if session.first:
+            meta["continues"] = session.rid
+        self.write_meta(session.path, meta)
         log("finished %s: %s, %d bytes" % (session.id, clock(seconds), session.path.stat().st_size))
         self.wake.set()
         return seconds
@@ -763,6 +819,13 @@ def make_app(cfg):
             rec.finish(s)
         await client.close()
 
+    async def hang_up(app):
+        # Without this a stopping server would keep gadget connections open for a while and throw away what
+        # arrives on them. Closed at once, the gadget keeps the audio and sends it again later.
+        for ws in list(rec.sockets):
+            await ws.close(code=WSCloseCode.GOING_AWAY)
+
+    app.on_shutdown.append(hang_up)
     app.cleanup_ctx.append(background)
     return app
 

@@ -23,6 +23,7 @@ import io.github.wsimon98.baktraq.data.RecordingStore
 import io.github.wsimon98.baktraq.gadget.GadgetImport
 import io.github.wsimon98.baktraq.gadget.PhoneTranscription
 import io.github.wsimon98.baktraq.receiver.Finished
+import io.github.wsimon98.baktraq.receiver.LiveRecording
 import io.github.wsimon98.baktraq.receiver.RecordReceiver
 import io.github.wsimon98.baktraq.server.ServerSend
 import io.github.wsimon98.baktraq.ui.MainActivity
@@ -37,12 +38,14 @@ import java.util.concurrent.Executors
 data class ReceiverState(
     /** The service is up and the port is open. */
     val listening: Boolean = false,
-    /** Seconds of the recording coming in now, or null when none is. */
-    val receiving: Int? = null,
+    val recordings: List<LiveRecording> = emptyList(),
+    val discoveryFailed: Boolean = false,
     val error: String? = null,
     /** The last thing that happened, in plain words ("Saved 1:15 from the gadget"). */
     val note: String? = null,
-)
+) {
+    val receiving: Int? get() = recordings.maxOfOrNull { it.seconds }
+}
 
 /** "Receive on this phone": anything (screen, boot) talks to [ReceiverService] through this. */
 object GadgetReceiver {
@@ -58,7 +61,7 @@ object GadgetReceiver {
         if (Prefs(ctx).receiverOn) send(ctx, ACTION_START)
         else {
             ctx.stopService(Intent(ctx, ReceiverService::class.java))
-            update { it.copy(listening = false, receiving = null, error = null) }
+            update { it.copy(listening = false, recordings = emptyList(), discoveryFailed = false, error = null) }
         }
     }
 
@@ -93,10 +96,15 @@ object GadgetInbox {
 
     /**
      * At process start, nothing is writing into the inbox yet: anything there was cut off by a crash, or
-     * finished but not yet saved. Only the names are read here; the work happens on the inbox thread.
+     * finished but not yet saved. Check packet counts before files can be moved into the library.
      */
     fun recoverAtStart(ctx: Context) {
-        val files = RecordReceiver.leftovers(dir(ctx))
+        val inbox = dir(ctx)
+        runCatching { RecordReceiver.checkpointLeftovers(inbox) }.onFailure {
+            Log.e("baktraq", "Could not check received packets", it)
+            return
+        }
+        val files = RecordReceiver.leftovers(inbox)
         if (files.isEmpty()) return
         val app = ctx.applicationContext
         exec.execute {
@@ -110,12 +118,13 @@ object GadgetInbox {
     private fun save(ctx: Context, rec: Finished) {
         val ref = "direct:" + rec.file.nameWithoutExtension
         if (RecordingStore.findGadget(ref) != null) { rec.cleanUp(); return }   // already in the library
-        val res = GadgetImport.import(rec.file, "Gadget " + Fmt.title(rec.startedAtMs), rec.startedAtMs,
-            rec.seconds.toLong(), rec.bookmarks.map { it * 1000L }, ref)
+        val title = "Gadget " + Fmt.title(rec.startedAtMs) + if (rec.continues != null) " (continued)" else ""
+        val res = GadgetImport.import(rec.file, title, rec.startedAtMs, rec.seconds.toLong(),
+            rec.bookmarksMs, ref, rec.continues, rec.durationMs)
         rec.cleanUp()
         GadgetReceiver.update {
-            it.copy(note = if (res.ok) "Saved ${Fmt.dur(rec.seconds * 1000L)} from the gadget" else
-                "Received ${Fmt.dur(rec.seconds * 1000L)} from the gadget, but it could not be opened")
+            it.copy(note = if (res.ok) "Saved ${Fmt.dur(rec.durationMs)} from the gadget" else
+                "Received ${Fmt.dur(rec.durationMs)} from the gadget, but it could not be opened")
         }
         if (res.ok) {
             val p = Prefs(ctx)
@@ -129,6 +138,7 @@ object GadgetInbox {
 class ReceiverService : Service() {
     private lateinit var prefs: Prefs
     private var rx: RecordReceiver? = null
+    private lateinit var discovery: ReceiverDiscovery
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
     @Volatile private var lastNote = 0L
@@ -139,6 +149,9 @@ class ReceiverService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
+        discovery = ReceiverDiscovery(this) { failed ->
+            GadgetReceiver.update { it.copy(discoveryFailed = failed) }
+        }
         ensureChannel(this)
     }
 
@@ -152,7 +165,7 @@ class ReceiverService : Service() {
 
     override fun onDestroy() {
         stopReceiver()
-        GadgetReceiver.update { it.copy(listening = false, receiving = null) }
+        GadgetReceiver.update { it.copy(listening = false, recordings = emptyList(), discoveryFailed = false) }
         super.onDestroy()
     }
 
@@ -162,17 +175,21 @@ class ReceiverService : Service() {
         try {
             r.start()
         } catch (e: IOException) {
-            Log.w(TAG, "Receiver could not open its port: " + e.javaClass.simpleName)
-            GadgetReceiver.update { it.copy(listening = false, receiving = null, error = "Port $port is in use. Pick another port.") }
+            Log.w(TAG, "Receiver could not start: " + e.javaClass.simpleName)
+            val message = if (e is java.net.BindException) "Port $port is in use. Pick another port."
+                else "Could not start receiving."
+            GadgetReceiver.update { it.copy(listening = false, recordings = emptyList(), discoveryFailed = false, error = message) }
             shutdown()
             return
         }
         rx = r
-        GadgetReceiver.update { it.copy(listening = true, receiving = null, error = null) }
+        GadgetReceiver.update { it.copy(listening = true, discoveryFailed = false, error = null) }
+        discovery.start(prefs.receiverServiceName, r.localPort)
         notifyNow(force = true)
     }
 
     private fun stopReceiver() {
+        discovery.stop()
         val r = rx ?: return
         rx = null
         r.stop()
@@ -180,33 +197,19 @@ class ReceiverService : Service() {
     }
 
     private val listener = object : RecordReceiver.Listener {
-        override fun onStarted(id: String) {
-            holdLocks()
-            GadgetReceiver.update { it.copy(receiving = 0) }
-            notifyNow(force = true)
-        }
-
-        override fun onProgress(id: String, seconds: Int) {
-            val longest = rx?.live()?.values?.maxOrNull() ?: seconds
-            GadgetReceiver.update { it.copy(receiving = longest) }
-            notifyNow()
+        override fun onLive(recordings: List<LiveRecording>, hasOpenSession: Boolean) {
+            val wasReceiving = GadgetReceiver.state.value.recordings.isNotEmpty()
+            GadgetReceiver.update { it.copy(recordings = recordings) }
+            if (hasOpenSession) runCatching { holdLocks() } else releaseLocks()
+            notifyNow(force = wasReceiving != recordings.isNotEmpty())
         }
 
         override fun onFinished(rec: Finished) {
             GadgetInbox.accept(this@ReceiverService, rec)
-            ended()
         }
 
         override fun onDropped(id: String, seconds: Int) {
             GadgetReceiver.update { it.copy(note = "A recording under 2 seconds was thrown away") }
-            ended()
-        }
-
-        private fun ended() {
-            val live = rx?.live().orEmpty()
-            GadgetReceiver.update { it.copy(receiving = live.values.maxOrNull()) }
-            if (live.isEmpty()) releaseLocks()
-            notifyNow(force = true)
         }
     }
 
@@ -252,8 +255,8 @@ class ReceiverService : Service() {
     private fun text(): String {
         val s = GadgetReceiver.state.value
         return when {
-            s.receiving != null -> "Receiving from the gadget, " + Fmt.dur(s.receiving * 1000L)
-            else -> "Waiting for the gadget"
+            else -> s.receiving?.let { "Receiving from the gadget, " + Fmt.dur(it * 1000L) }
+                ?: "Waiting for the gadget"
         }
     }
 

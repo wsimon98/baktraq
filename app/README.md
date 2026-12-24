@@ -2,7 +2,7 @@
 
 An Android app: a recorder in its own right, and the companion for the gadget. Android 10 or newer.
 
-**State: it builds, installs and starts on a real phone (Android 16), and it has received a recording from a real gadget.** Nobody has looked at its screens on a phone yet, so treat the look, the permission prompts and everything marked "written" below as not proven.
+**State: it builds, installs and starts on a real phone (Android 16), and it receives recordings from a real gadget that finds the phone by itself.** Nobody has looked at its screens on a phone yet, so treat the look, the permission prompts and everything marked "written" below as not proven.
 
 ## What is in it
 
@@ -12,8 +12,11 @@ An Android app: a recorder in its own right, and the companion for the gadget. A
 | On-phone transcription, or a transcription address and key of your own | same |
 | Light and dark mode, labeled navigation, permission screens | written, not tried on a phone |
 | Sending phone recordings to [your own server](../server/) | written against the server's tests; not tried against a real server from a phone |
-| Gadget screen: status, Wi-Fi set-up, the gadget's recordings | written, not tried with a gadget |
-| Receiving straight from the gadget, with no server ("Receive on this phone") | works with a real gadget: one short recording arrived whole, with its bookmark, and landed in the library. Its own tests pass. The switch was turned on through the settings file, not by tapping |
+| Gadget screen: status, the gadget's recordings | written, not tried with a gadget |
+| Wi-Fi set-up for the gadget, which also tells it where to send: this phone (found by itself), another receiver, or leave as it is | written, not tried with a gadget |
+| A "gadget is recording" card with the running time while audio comes in | written, with a test; not looked at on a phone |
+| Receiving straight from the gadget, with no server ("Receive on this phone") | works with a real gadget: recordings sent live, recordings the gadget had kept while the phone was out of reach, and one cut short by a gadget restart all arrived whole, with bookmarks and the right start time. Its own tests pass. The switch was turned on through the settings file, not by tapping |
+| Announcing itself on the local network so the gadget needs no address | works: a real gadget found the phone on a home Wi-Fi. Not tried with the phone's screen off for a long time, or after a phone restart |
 | Choosing who transcribes the gadget's recordings, this phone or your server, and picking them up from the server | written, with tests; not tried against a real server from a phone |
 
 Everything to do with a server or the gadget is off and blank until you fill it in. The app records and transcribes without either.
@@ -33,7 +36,7 @@ The debug build installs next to a release build as "baktraq debug".
 - The speech models are downloaded by the app itself the first time you turn on-phone transcription on.
 - The build is set to use 3 GB of memory (`gradle.properties`). With less it can run out and leave a large `.hprof` file behind: delete it.
 
-`./gradlew testDebugUnitTest` runs 27 tests of the receiver, the Ogg writer, the pickup bookkeeping and the resampler. They need no phone.
+`./gradlew testDebugUnitTest` runs 38 tests of the receiver, the Ogg writer, the pickup bookkeeping and the resampler. They need no phone.
 
 There is no signed release build yet.
 
@@ -50,10 +53,18 @@ Network access is used only for what you set up: downloading speech models, a tr
 
 ## Using it with the gadget and no server
 
-On the Gadget screen, turn on **Receive on this phone**. The app shows an address (one per network the phone is on) and a key. Give both to the gadget, either with the [flasher](../flasher/#wi-fi-and-receiver-settings-over-usb) or on the gadget's set-up page. From then on, whatever the gadget records goes straight into the app's library while both are on the same Wi-Fi.
+On the Gadget screen, turn on **Receive on this phone**. The app shows a key and, for those who want them, its addresses.
+
+Then tell the gadget, one of two ways:
+
+- **From the app:** run the gadget's Wi-Fi set-up on the Gadget screen and leave "This phone" chosen. The app gives the gadget its key and tells it to find the phone by itself.
+- **Over USB:** in the [flasher's](../flasher/#wi-fi-and-receiver-settings-over-usb) settings file put `receiver = "auto"` and the key.
+
+From then on, whatever the gadget records goes straight into the app's library while both are on the same Wi-Fi, or while the gadget is on the phone's own hotspot. When the phone is out of reach the gadget keeps the recording and hands it over later. See [how the gadget does that](../firmware/README.md#when-the-receiver-is-out-of-reach).
 
 - The phone keeps a notification up while it is listening. That is what keeps Android from stopping it.
-- The address is the phone's address on your Wi-Fi. If your router gives the phone a new one, the gadget needs the new address. Finding the phone automatically is planned.
+- The gadget finds the phone through a small announcement the app makes on the local network (the service `_baktraq._tcp`). Some guest and office networks block that; then give the gadget one of the addresses the app shows instead.
+- Anyone on the same network could pretend to be the phone and would be sent the gadget's key and audio. Use `auto` on a network you trust.
 - The connection is not encrypted. Use it on a network you trust, such as your home Wi-Fi or your phone's own hotspot.
 
 ## Using it with your own server

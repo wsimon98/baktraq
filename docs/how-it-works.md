@@ -10,12 +10,13 @@ This page describes the plan. Details will change as it is built.
 
 ### Recording
 
-1. Hold the side button. The screen shows `REC` and a running time.
+1. Hold the side button. The screen gets a red frame and shows the running time.
 2. The gadget streams the audio over Wi-Fi as it records.
-3. If the connection drops, it keeps the audio in memory and sends it when the connection comes back, so a weak signal does not put a hole in the recording.
-4. Tap the button for a bookmark. Hold it again to stop.
+3. It forgets nothing until the receiver has said it holds it. If the connection drops, it sends that part again when the connection is back, so a weak signal does not put a hole in the recording.
+4. If no receiver is in reach, or there is no Wi-Fi at all, the recording is kept on the gadget's own storage (about 45 minutes fit) and handed over by itself later, with its real time.
+5. Tap the button for a bookmark. Hold it again to stop.
 
-Planned next: saving to the gadget's spare storage when there is no Wi-Fi at all (about 45 minutes), then sending it later.
+The gadget can find the phone app by itself on your Wi-Fi or on the phone's own hotspot, so there is no address to type. The details are in the [firmware's README](../firmware/README.md) and in [the protocol](protocol.md).
 
 ### Getting on Wi-Fi
 

@@ -28,11 +28,16 @@ class RecordReceiverTest {
     private val dropped = LinkedBlockingQueue<Pair<String, Int>>()
     private var port = 0
 
-    private fun startReceiver(idleMs: Long = 10 * 60_000L) {
+    private fun startReceiver(
+        idleMs: Long = 10 * 60_000L,
+        now: () -> Long = System::currentTimeMillis,
+        live: (List<LiveRecording>) -> Unit = {},
+    ) {
         rx = RecordReceiver(dir, key, 0, object : RecordReceiver.Listener {
+            override fun onLive(recordings: List<LiveRecording>, hasOpenSession: Boolean) = live(recordings)
             override fun onFinished(rec: Finished) { finished.add(rec) }
             override fun onDropped(id: String, seconds: Int) { dropped.add(id to seconds) }
-        }, idleFinishMs = idleMs, bind = InetAddress.getLoopbackAddress())
+        }, idleFinishMs = idleMs, bind = InetAddress.getLoopbackAddress(), now = now)
         rx.start()
         port = rx.localPort
     }
@@ -47,9 +52,12 @@ class RecordReceiverTest {
         dir.deleteRecursively()
     }
 
-    private fun start(c: TestClient, id: String): Map<String, Any?> {
-        c.text("""{"type":"start","id":"$id","sample_rate":16000,"frame_ms":60}""")
-        return Json.obj(c.readText() ?: error("no answer to start"))!!
+    private fun start(c: TestClient, id: String, from: Long? = null, endedAgo: Long? = null): Map<String, Any?> {
+        val message = mutableMapOf<String, Any?>("type" to "start", "id" to id, "sample_rate" to 16000, "frame_ms" to 60)
+        from?.let { message["from"] = it }
+        endedAgo?.let { message["ended_ago"] = it }
+        c.text(Json.write(message))
+        return Json.obj(c.answer() ?: error("no answer to start"))!!
     }
 
     private fun audioFiles() = dir.listFiles { f -> f.name.endsWith(".ogg") }.orEmpty()
@@ -72,10 +80,10 @@ class RecordReceiverTest {
         assertEquals(6, a2.int("seconds"))
         repeat(100) { c2.binary(packet) }
         c2.text("""{"type":"stop"}""")
-        val saved = Json.obj(c2.readText() ?: error("no answer to stop"))!!
+        val saved = Json.obj(c2.answer() ?: error("no answer to stop"))!!
         assertEquals("saved", saved.string("type"))
         assertEquals(12, saved.int("seconds"))
-        assertNull("the connection ends after saved", c2.readText())
+        assertNull("the connection ends after saved", c2.answer())
 
         val rec = finished.poll(5, TimeUnit.SECONDS)
         assertNotNull(rec); rec!!
@@ -101,6 +109,254 @@ class RecordReceiverTest {
         assertEquals(1, pages.map { it.serial }.distinct().size)
     }
 
+    @Test fun replayAfterLostSavedStoresOnlyOneRecording() {
+        val id = "1234abcd"
+        val first = TestClient.connect(port, key)
+        start(first, id, from = 0)
+        repeat(100) { first.binary(packet) }
+        first.text("""{"type":"stop"}""")
+        val rec = takeFinished()
+        first.drop() // The gadget never reads saved.
+
+        val replay = TestClient.connect(port, key)
+        assertEquals(100, start(replay, id, from = 0).int("packets"))
+        repeat(100) { replay.binary(packet) }
+        assertEquals(6, stop(replay).int("seconds"))
+        assertEquals(100, audioPackets(rec))
+        assertEquals(1, audioFiles().size)
+        assertNull(finished.poll())
+    }
+
+    @Test fun reconnectSkipsThirtyPacketsAndTheirBookmarks() {
+        val id = "1234abcd"
+        val first = TestClient.connect(port, key)
+        start(first, id, from = 0)
+        repeat(80) { first.binary(packet) }
+        mark(first)
+        repeat(20) { first.binary(packet) }
+        first.drop()
+
+        val second = TestClient.connect(port, key)
+        assertEquals(100, start(second, id, from = 70).int("packets"))
+        repeat(10) { second.binary(packet) }
+        mark(second)
+        repeat(40) { second.binary(packet) }
+        mark(second)
+        stop(second)
+        val rec = takeFinished()
+        assertEquals(120, audioPackets(rec))
+        assertEquals(listOf(4_800L, 7_200L), rec.bookmarksMs)
+    }
+
+    @Test fun reconnectWithGapKeepsAudioOnBothSides() {
+        val id = "1234abcd"
+        val first = TestClient.connect(port, key)
+        start(first, id, from = 0)
+        repeat(50) { first.binary(packet) }
+        first.drop()
+
+        val second = TestClient.connect(port, key)
+        assertEquals(50, start(second, id, from = 70).int("packets"))
+        repeat(50) { second.binary(packet) }
+        stop(second)
+        assertEquals(100, audioPackets(takeFinished()))
+        val replay = TestClient.connect(port, key)
+        assertEquals(120, start(replay, id, from = 120).int("packets"))
+        stop(replay)
+    }
+
+    @Test fun lateReconnectMakesASeparatePieceAndKeepsItsShortTail() {
+        rx.stop()
+        startReceiver(idleMs = 300)
+        val id = "1234abcd"
+        val first = TestClient.connect(port, key)
+        start(first, id, from = 0)
+        repeat(50) { first.binary(packet) }
+        // Leave the socket open. The recording itself has gone quiet.
+        assertEquals(50, audioPackets(takeFinished()))
+        first.drop()
+
+        val second = TestClient.connect(port, key)
+        assertEquals(50, start(second, id, from = 40).int("packets"))
+        repeat(5) { second.binary(packet) }
+        mark(second)
+        repeat(10) { second.binary(packet) }
+        mark(second)
+        repeat(5) { second.binary(packet) }
+        stop(second)
+        val piece = takeFinished()
+        assertEquals(id, piece.continues)
+        assertEquals(10, audioPackets(piece))
+        assertEquals(listOf(300L), piece.bookmarksMs)
+        assertEquals(600L, piece.durationMs)
+    }
+
+    @Test fun interruptedPieceCanBeReplayedFromItsBeginning() {
+        val id = "1234abcd"
+        val first = TestClient.connect(port, key)
+        start(first, id, from = 0)
+        repeat(50) { first.binary(packet) }
+        stop(first)
+        assertEquals(50, audioPackets(takeFinished()))
+
+        val piece = TestClient.connect(port, key)
+        start(piece, id, from = 50)
+        repeat(25) { piece.binary(packet) }
+        mark(piece)
+        piece.drop()
+
+        val again = TestClient.connect(port, key)
+        assertEquals(75, start(again, id, from = 50).int("packets"))
+        repeat(25) { again.binary(packet) }
+        mark(again)
+        repeat(25) { again.binary(packet) }
+        stop(again)
+        val rec = takeFinished()
+        assertEquals(id, rec.continues)
+        assertEquals(50, audioPackets(rec))
+        assertEquals(listOf(1_500L), rec.bookmarksMs)
+    }
+
+    @Test fun fastUploadUsesStopTimeAndKeepsAllThousandPackets() {
+        rx.stop()
+        val clock = java.util.concurrent.atomic.AtomicLong(1_000_000)
+        startReceiver(now = clock::get)
+        val c = TestClient.connect(port, key)
+        start(c, "1234abcd", from = 0, endedAgo = 120)
+        repeat(1_000) { c.binary(packet) }
+        clock.addAndGet(7_000)
+        stop(c)
+        val rec = takeFinished()
+        assertEquals(827_000L, rec.startedAtMs)
+        assertEquals(60, rec.seconds)
+        assertEquals(1_000, audioPackets(rec))
+    }
+
+    @Test fun heldPacketsSurviveReceiverRestartAndInboxCleanup() {
+        val id = "1234abcd"
+        val c = TestClient.connect(port, key)
+        start(c, id, from = 0)
+        repeat(75) { c.binary(packet) }
+        stop(c)
+        takeFinished().cleanUp()
+        rx.stop()
+        File(dir, "held-packets.json.tmp").writeText("{") // A torn replacement must leave the old file usable.
+        startReceiver()
+
+        val replay = TestClient.connect(port, key)
+        assertEquals(75, start(replay, id, from = 0).int("packets"))
+        repeat(75) { replay.binary(packet) }
+        stop(replay)
+        assertTrue(audioFiles().isEmpty())
+        assertNull(finished.poll())
+    }
+
+    @Test fun historyKeepsTheMostRecentThreeHundredIds() {
+        val ids = (1..301).map { it.toString(16).padStart(8, '0') }
+        writeNote(File(dir, "held-packets.json"), ids.take(300).associateWith { listOf(1, 2_880) })
+        HeldPackets(dir).save(ids.last(), HeldPackets.Entry(2, 5_760))
+
+        val reopened = HeldPackets(dir)
+        assertEquals(0L, reopened[ids.first()].next)
+        assertEquals(1L, reopened[ids[1]].next)
+        assertEquals(2L, reopened[ids.last()].next)
+        assertEquals(300, readNote(File(dir, "held-packets.json"))!!.size)
+    }
+
+    @Test fun crashRecoveryCountsOnlyPacketsOnCompletePagesAcrossAGap() {
+        rx.stop()
+        startReceiver(now = { 1_000_000L })
+        val id = "1234abcd"
+        val first = TestClient.connect(port, key)
+        start(first, id, from = 0)
+        repeat(40) { first.binary(packet) }
+        first.drop()
+        val second = TestClient.connect(port, key)
+        assertEquals(40, start(second, id, from = 50).int("packets"))
+        repeat(11) { second.binary(packet) }
+        second.sendFrame(9, ByteArray(0))
+        assertEquals(10, second.read()!!.op)
+
+        val original = dir
+        val copy = Files.createTempDirectory("baktraq-crash").toFile()
+        try {
+            original.listFiles().orEmpty().forEach { it.copyTo(File(copy, it.name)) }
+            File(copy, audioFiles().single().name).appendBytes("OggS".toByteArray() + ByteArray(10))
+            second.drop()
+            rx.stop()
+            takeFinished()
+            dir = copy
+            startReceiver()
+            val replay = TestClient.connect(port, key)
+            assertEquals(58, start(replay, id, from = 50).int("packets"))
+            repeat(11) { replay.binary(packet) }
+            stop(replay)
+            assertEquals(3, audioPackets(takeFinished()))
+            assertEquals(51, audioFiles().sumOf { file ->
+                OggReader.pages(file.readBytes()).sumOf { it.packets.size } - 2
+            })
+        } finally {
+            rx.stop()
+            original.deleteRecursively()
+        }
+    }
+
+    @Test fun liveViewFailuresDoNotInterruptAudio() {
+        rx.stop()
+        val seen = LinkedBlockingQueue<List<LiveRecording>>()
+        startReceiver(live = { seen.add(it); error("live view failed") })
+        val c = TestClient.connect(port, key)
+        start(c, "1234abcd", from = 0, endedAgo = 10)
+        repeat(50) { c.binary(packet) }
+        mark(c)
+        stop(c)
+        assertTrue(seen.contains(listOf(LiveRecording(3, 1, true))))
+        assertEquals(emptyList<LiveRecording>(), seen.last())
+        assertEquals(50, audioPackets(takeFinished()))
+    }
+
+    /** The next answer that is not a "have"; those go into [haves]. */
+    private val haves = ArrayList<Long>()
+    private fun TestClient.answer(): String? {
+        while (true) {
+            val text = readText() ?: return null
+            val msg = Json.obj(text)
+            if (msg?.get("type") != "have") return text
+            haves += msg["packets"] as Long
+        }
+    }
+
+    @Test fun saysWhatItHoldsWhileAudioComesIn() {
+        val id = "00aa11bb22cc4400"
+        val c1 = TestClient.connect(port, key)
+        start(c1, id, from = 0)
+        repeat(60) { c1.binary(packet) }
+        stop(c1)
+        assertEquals(listOf(25L, 50L), haves)
+        haves.clear()
+        // Sent again from the start with twenty more: nothing below 60 is taken twice, and it says so.
+        val c2 = TestClient.connect(port, key)
+        assertEquals(60L, start(c2, id, from = 0)["packets"])
+        repeat(80) { c2.binary(packet) }
+        stop(c2)
+        assertEquals(listOf(60L, 60L, 75L), haves)
+    }
+
+    private fun mark(c: TestClient) = c.text("""{"type":"mark"}""")
+
+    private fun stop(c: TestClient): Map<String, Any?> {
+        c.text("""{"type":"stop"}""")
+        val saved = Json.obj(c.answer() ?: error("no answer to stop"))!!
+        assertEquals("saved", saved.string("type"))
+        c.drop()
+        return saved
+    }
+
+    private fun takeFinished(): Finished = finished.poll(5, TimeUnit.SECONDS) ?: error("no recording saved")
+
+    private fun audioPackets(rec: Finished): Int =
+        OggReader.pages(rec.file.readBytes()).sumOf { it.packets.size } - 2
+
     @Test fun wrongKeyGets401() {
         val c = TestClient.connect(port, "not-the-key")
         assertEquals(401, c.status)
@@ -120,7 +376,7 @@ class RecordReceiverTest {
             val c = TestClient.connect(port, key)
             assertEquals(101, c.status)
             c.text("""{"type":"start","id":"$bad","sample_rate":16000,"frame_ms":60}""")
-            assertNull("closed without an answer", c.readText())
+            assertNull("closed without an answer", c.answer())
             c.drop()
         }
         assertEquals(0, dir.listFiles().orEmpty().size)
@@ -131,7 +387,7 @@ class RecordReceiverTest {
         start(c, "aaaabbbb")
         repeat(20) { c.binary(packet) }    // 1.2 s
         c.text("""{"type":"stop"}""")
-        val saved = Json.obj(c.readText()!!)!!
+        val saved = Json.obj(c.answer()!!)!!
         assertEquals(1, saved.int("seconds"))
         assertEquals("aaaabbbb" to 1, dropped.poll(5, TimeUnit.SECONDS))
         assertNull(finished.poll(200, TimeUnit.MILLISECONDS))
@@ -154,7 +410,7 @@ class RecordReceiverTest {
         assertEquals(10, c.read()!!.op)
         c.sendFrame(0, """cafe0123","sample_rate":16000,""".toByteArray(), fin = false)
         c.sendFrame(0, """"frame_ms":60}""".toByteArray(), fin = true)
-        val a = Json.obj(c.readText()!!)!!
+        val a = Json.obj(c.answer()!!)!!
         assertEquals("recording", a.string("type"))
         assertEquals("cafe0123", a.string("id"))
         c.drop()

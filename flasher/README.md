@@ -63,7 +63,7 @@ Copy [setup.example.toml](setup.example.toml) to a file of your own and fill it 
 ```toml
 wifi_name = "My Wi-Fi"
 wifi_password = "its password"
-receiver = "ws://192.168.1.50:8750/record/"   # from the app ("Receive on this phone") or your server
+receiver = "auto"                 # the phone app; or your server: "ws://192.168.1.50:8750/record/"
 key = "this gadget's key"
 ```
 
@@ -129,9 +129,10 @@ Tried on one real gadget, from Windows, on 24 December 2026:
 - `ports` and `check` found it and named the chip and flash size.
 - `backup` read all 16 MB.
 - `flash --full --setup` wrote all five parts and the settings, each verified, and the gadget started on the new firmware and joined the Wi-Fi from the settings file.
-- `setup` alone replaced the settings (twice) and the gadget used the new receiver each time.
+- `setup` alone replaced the settings (several times) and the gadget used the new Wi-Fi and receiver each time, including `receiver = "auto"`.
+- `flash` without `--full` updated the app and assets (three times, once together with `--setup`) and left the recordings kept on the gadget alone, and the settings too when no `--setup` was given.
 
-**Not tested yet:** an update without `--full` (the layout read), `--erase-settings`, and anything on Linux with a gadget. `flash.sh` was run on Ubuntu only as far as its "install python3-venv" message, because that machine lacked the package.
+**Not tested yet:** `--erase-settings`, and anything on Linux with a gadget. `flash.sh` was run on Ubuntu only as far as its "install python3-venv" message, because that machine lacked the package.
 
 ## For developers: making a bundle
 

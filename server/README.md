@@ -4,7 +4,7 @@ A small server you run yourself. The gadget streams a recording to it. The serve
 
 It is one Python file with one dependency.
 
-> **Status:** built and tested with a pretend gadget, and it has received one short recording from a real gadget running the [firmware](../firmware/). It has not been tried with a real speech-to-text service or real mail. See [what is tested](#what-is-tested).
+> **Status:** built and tested with a pretend gadget, and it has received recordings from a real gadget running the [firmware](../firmware/): live, kept on the gadget and sent later, and one where the server was stopped part-way (it arrived as two pieces that together were the whole recording). It has not been tried with a real speech-to-text service or real mail. See [what is tested](#what-is-tested).
 
 ## What it does
 
@@ -114,13 +114,16 @@ The gadget opens a websocket to `/record/` with the header `Authorization: Beare
 
 ## What is tested
 
-`python -m unittest discover -s tests -v` runs 18 tests against a pretend gadget, a pretend phone app, a pretend speech-to-text service and a pretend mail server, all on the same computer:
+`python -m unittest discover -s tests -v` runs 24 tests against a pretend gadget, a pretend phone app, a pretend speech-to-text service and a pretend mail server, all on the same computer:
 
 - A recording with a dropped connection and a bookmark comes out as one valid Ogg Opus file of the right length, with a transcript and an email.
 - A wrong or missing key is refused. One gadget cannot take over another's recording.
 - A failing speech-to-text address is retried, and given up on after the limit, with the audio kept.
 - With speech-to-text off, the audio is still saved.
 - A gadget that never comes back, and a file left by a restart, are both finished and processed.
+- Audio sent twice is stored once: a whole recording sent again, an overlap after a reconnect, and a recording that arrives in pieces. What the server holds is remembered over a restart.
+- The server tells the gadget what it holds while audio comes in, and hangs up at once when it is stopped, so the gadget keeps what did not arrive.
+- A recording made earlier gets its real start time.
 - A phone upload with its own transcript is kept as sent and not transcribed again; one without is transcribed; a repeat is not stored twice.
 - Uploads with a wrong key, a wrong file type, missing fields or too large a file are refused and leave nothing behind.
 - The status call shows each gadget and a recording in progress.

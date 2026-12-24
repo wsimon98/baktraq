@@ -42,12 +42,11 @@ private const val NOTIFY_WHY = "So you can see when the phone is listening for t
 
 /** "Receive on this phone": the gadget sends its recordings straight here, no server needed. */
 @Composable
-fun ReceiveOnPhoneCard(prefs: Prefs) {
+fun ReceiveOnPhoneCard(prefs: Prefs, on: Boolean, notify: PermissionHandle, setOn: (Boolean) -> Unit) {
     val ctx = LocalContext.current
     val p = Bk.colors
     val clip = LocalClipboardManager.current
     val st by GadgetReceiver.state.collectAsStateWithLifecycle()
-    var on by remember { mutableStateOf(prefs.receiverOn) }
     var portText by remember { mutableStateOf(prefs.receiverPort.toString()) }
     var key by remember { mutableStateOf(prefs.receiverKey) }
     var showKey by remember { mutableStateOf(false) }
@@ -56,8 +55,6 @@ fun ReceiveOnPhoneCard(prefs: Prefs) {
     val life by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val port = portText.toIntOrNull()?.takeIf { it in 1024..65535 }
     val addresses = remember(life, st.listening, port) { ReceiverAddresses.urls(port ?: prefs.receiverPort) }
-    // Asked when the switch is turned on, with a reason; the receiver works either way.
-    val notify = rememberPermission(Perms.notify, Perms.NOTIFY)
     val notifyOn = notificationsOnState()
 
     // Apply a new port once typing stops.
@@ -70,11 +67,7 @@ fun ReceiveOnPhoneCard(prefs: Prefs) {
 
     Column(Modifier.fillMaxWidth().card(p).padding(horizontal = 14.dp, vertical = 6.dp)) {
         SwitchRow("Receive on this phone", on,
-            detail = "The gadget sends its recordings straight to this phone. No server needed.") { v ->
-            on = v; prefs.receiverOn = v
-            if (v && Build.VERSION.SDK_INT >= 33 && !notify.granted && !notify.blocked) notify.request()
-            GadgetReceiver.apply(ctx)
-        }
+            detail = "A gadget set to find this phone needs only the key.", onChange = setOn)
         val (line, bad) = when {
             !on -> "Off" to false
             st.error != null -> (st.error ?: "") to true
@@ -84,6 +77,9 @@ fun ReceiveOnPhoneCard(prefs: Prefs) {
         }
         StatusLine("Now", line, if (bad) p.redText else p.ink)
         st.note?.let { if (on) StatusLine("Last", it, p.text2) }
+        if (on && st.discoveryFailed) {
+            Text("This phone cannot be found automatically.", color = p.redText, fontSize = 14.sp)
+        }
 
         if (on) {
             if (!notifyOn) {

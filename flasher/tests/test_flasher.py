@@ -185,6 +185,13 @@ class FlasherTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertNotIn("correct horse", out)
 
+    def test_receiver_may_be_auto(self):
+        text = 'wifi_name = "Home"\nwifi_password = "correct horse"\nreceiver = "auto"\nkey = "gadget-key-123"\n'
+        code, out = run2("setup", str(self.setup_file(text)), "--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("receiver found by itself (with a key)", out)
+        self.assertNotIn("gadget-key-123", out)
+
     def test_setup_and_erase_settings_together_is_refused(self):
         code, out = run2("flash", str(self.bundle), "--full", "--erase-settings", "--setup", str(self.setup_file(self.GOOD)), "--dry-run")
         self.assertEqual(code, 2)
