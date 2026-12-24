@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from aiohttp import ClientSession, WSServerHandshakeError, web
+from aiohttp import ClientSession, FormData, WSServerHandshakeError, web
 from aiohttp.test_utils import TestServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -119,12 +119,13 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
         await self.mail_server.wait_closed()
         self.tmp.cleanup()
 
-    async def start(self, transcribe=True, email=False, app_key=APP_KEY, extra=""):
+    async def start(self, transcribe=True, email=False, app_key=APP_KEY, extra="", server_extra=""):
         cfg_path = Path(self.tmp.name) / "config.toml"
         cfg_path.write_text("""
 [server]
 data_dir = "data"
 idle_finish_seconds = 1
+%s
 [[gadget]]
 name = "pocket"
 key = "%s"
@@ -146,7 +147,7 @@ port = %d
 starttls = false
 from = "recorder@example.com"
 to = "me@example.com"
-""" % (GADGET_KEY, OTHER_KEY, app_key, str(self.fake.make_url("/v1/audio/transcriptions")) if transcribe else "", extra,
+""" % (server_extra, GADGET_KEY, OTHER_KEY, app_key, str(self.fake.make_url("/v1/audio/transcriptions")) if transcribe else "", extra,
        "true" if email else "false", self.mail_server.sockets[0].getsockname()[1]), encoding="utf-8")
         self.cfg = bs.load_config(cfg_path)
         self.server = TestServer(bs.make_app(self.cfg))
@@ -318,6 +319,111 @@ to = "me@example.com"
         by_id = {m["id"]: m for m in self.metas()}
         self.assertEqual(by_id["abcdef012345"]["seconds"], 6)
         self.assertEqual((by_id["0a0b0c0d0e0f"]["seconds"], by_id["0a0b0c0d0e0f"]["gadget"]), (5, "unknown"))
+
+    # ---- the phone app -----------------------------------------------------------------------------------------
+    APP = {"Authorization": "Bearer " + APP_KEY}
+
+    async def upload(self, audio=b"A" * 5000, name="talk.m4a", headers=None, **fields):
+        form = FormData()
+        for key, value in fields.items():
+            form.add_field(key, str(value))
+        if audio is not None:
+            form.add_field("audio", audio, filename=name, content_type="application/octet-stream")
+        async with self.client.post(self.server.make_url("/api/upload"), data=form,
+                                    headers=self.APP if headers is None else headers) as r:
+            return r.status, await r.json()
+
+    async def get(self, path, headers=None):
+        async with self.client.get(self.server.make_url(path), headers=self.APP if headers is None else headers) as r:
+            return r.status, await r.json()
+
+    async def test_phone_upload_with_its_own_transcript(self):
+        await self.start()
+        code, got = await self.upload(client_id="phone-rec-1", started_at="2026-03-04T17:30:00Z", duration_sec=65,
+                                      title="Team  sync", bookmarks="61, 5", transcript="Ann: hello\nBob: hi")
+        self.assertEqual((code, got["status"]), (200, "transcribed"))
+        rid = got["id"]
+        await asyncio.sleep(0.8)
+        self.assertEqual(self.heard, [], "the phone sent a transcript, so the audio is not transcribed again")
+        audio = next(self.folder.glob("*_%s.m4a" % rid))
+        self.assertEqual(audio.read_bytes(), b"A" * 5000)
+        md = audio.with_suffix(".md").read_text(encoding="utf-8")
+        for expected in ("# Team sync", "- Length: 1:05", "- Recorded on: the phone", "- Bookmarks: 0:05, 1:01", "Ann: hello"):
+            self.assertIn(expected, md)
+        # the same recording sent again (a retry) is not stored twice
+        code, again = await self.upload(client_id="phone-rec-1", started_at="2026-03-04T17:30:00Z", duration_sec=65)
+        self.assertEqual((code, again["id"], again.get("already_here")), (200, rid, True))
+        self.assertEqual(len(list(self.folder.glob("*.json"))), 1)
+        self.assertEqual(list(self.folder.glob("*.part")), [])
+        code, one = await self.get("/api/recordings/" + rid)
+        self.assertEqual((one["source"], one["title"], one["seconds"], one["bookmarks"], one["transcript"]),
+                         ("phone", "Team sync", 65, [5, 61], "Ann: hello\nBob: hi"))
+        self.assertEqual(one["started_at"], "2026-03-04T17:30:00Z")
+        async with self.client.get(self.server.make_url("/api/recordings/%s/audio" % rid), headers=self.APP) as r:
+            self.assertEqual(await r.read(), b"A" * 5000)
+
+    async def test_phone_upload_without_transcript_is_transcribed_and_lists_filter(self):
+        await self.start()
+        code, got = await self.upload(name="walk.wav", started_at="2026-03-05T08:00:00Z", duration_sec=30)
+        self.assertEqual((code, got["status"]), (200, "recorded"))
+        await self.record(packets=50)
+        await self.wait_for(lambda: len([m for m in self.metas() if m["status"] == "transcribed"]) == 2)
+        self.assertEqual(sorted(h["name"].rsplit(".", 1)[1] for h in self.heard), ["ogg", "wav"])
+        _, phone = await self.get("/api/recordings?source=phone")
+        _, gadget = await self.get("/api/recordings?source=gadget")
+        _, both = await self.get("/api/recordings")
+        self.assertEqual([r["source"] for r in phone["recordings"]], ["phone"])
+        self.assertEqual([(r["source"], r["gadget"]) for r in gadget["recordings"]], [("gadget", "pocket")])
+        self.assertEqual(len(both["recordings"]), 2)
+        self.assertTrue(all(r["has_transcript"] for r in both["recordings"]))
+        _, one = await self.get("/api/recordings/" + got["id"])
+        self.assertEqual(one["transcript"], "Hello from the test transcript.")
+
+    async def test_phone_upload_refusals(self):
+        await self.start(server_extra="max_upload_mb = 0.01")
+        ok = {"started_at": "2026-03-05T08:00:00Z", "duration_sec": 30}
+        self.assertEqual(await self.upload(headers={"Authorization": "Bearer nope"}, **ok),
+                         (401, {"error": "That key is not this server's app key.", "code": "BAD_KEY"}))
+        self.assertEqual((await self.upload(headers={"Authorization": "Bearer " + GADGET_KEY}, **ok))[0], 401)
+        code, got = await self.upload(name="virus.exe", **ok)
+        self.assertEqual((code, got["code"]), (400, "BAD_FILE"))
+        code, got = await self.upload(duration_sec=30)
+        self.assertEqual((code, got["code"]), (400, "MISSING_FIELD"))
+        code, got = await self.upload(started_at="2026-03-05T08:00:00Z", duration_sec="long")
+        self.assertEqual((code, got["code"]), (400, "MISSING_FIELD"))
+        code, got = await self.upload(audio=None, **ok)
+        self.assertEqual((code, got["code"]), (400, "MISSING_FIELD"))
+        code, got = await self.upload(audio=b"B" * 50_000, **ok)
+        self.assertEqual((code, got["code"]), (413, "TOO_LARGE"))
+        code, got = await self.get("/api/recordings/0123456789ab")
+        self.assertEqual((code, got["code"]), (404, "NOT_FOUND"))
+        self.assertEqual(list(self.folder.glob("*")), [], "nothing is left behind by a refused upload")
+
+    async def test_status_shows_gadgets_and_a_recording_in_progress(self):
+        await self.start()
+        code, status = await self.get("/api/status")
+        self.assertEqual(code, 200)
+        self.assertEqual((status["server"], status["api"], status["transcription"]), ("baktraq", 1, True))
+        self.assertEqual(status["gadgets"], [{"name": "pocket", "seen_seconds_ago": None, "recording": None},
+                                             {"name": "second", "seen_seconds_ago": None, "recording": None}])
+        async with self.ws() as ws:
+            await ws.send_json({"type": "start", "id": "c0ffee001122"})
+            await ws.receive_json(timeout=5)
+            for _ in range(60):
+                await ws.send_bytes(PACKET)
+            await asyncio.sleep(0.2)
+            _, status = await self.get("/api/status")
+            pocket = status["gadgets"][0]
+            self.assertEqual(pocket["recording"], {"id": "c0ffee001122", "seconds": 3})
+            self.assertLessEqual(pocket["seen_seconds_ago"], 2)
+            self.assertIsNone(status["gadgets"][1]["seen_seconds_ago"])
+            _, listing = await self.get("/api/recordings")
+            self.assertEqual(listing["recording_now"], [{"id": "c0ffee001122", "gadget": "pocket", "seconds": 3}])
+            await ws.send_json({"type": "stop"})
+            await ws.receive_json(timeout=5)
+        _, status = await self.get("/api/status")
+        self.assertIsNone(status["gadgets"][0]["recording"])
+        self.assertEqual((await self.get("/api/status", headers={}))[0], 401)
 
 
 class ConfigTests(unittest.TestCase):

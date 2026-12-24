@@ -8,6 +8,7 @@ data_dir = "data"           # recordings and transcripts go in data/recordings
 idle_finish_seconds = 600   # a gadget that vanished for this long: its recording is closed and processed
 max_hours = 6               # longest single recording
 keep_audio_days = 0         # delete audio after this many days (transcripts stay); 0 keeps it forever
+max_upload_mb = 500         # largest recording the phone app may send
 
 # One block per gadget. Each gadget gets its own key.
 # Make a key with:  python baktraq_server.py newkey
@@ -15,7 +16,8 @@ keep_audio_days = 0         # delete audio after this many days (transcripts sta
 name = "pocket"
 key = "CHANGE-ME-run-newkey-and-paste-it-here"
 
-# The phone app reads recordings and transcripts with this key. Leave empty to switch that off.
+# The phone app uses this key to read recordings and transcripts and to send its own recordings.
+# Leave empty to switch that off. It must differ from the gadget keys.
 [app]
 key = ""
 

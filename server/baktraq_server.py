@@ -19,7 +19,9 @@ Nothing that was said is ever written to the log, and neither are keys.
 """
 import argparse
 import asyncio
+import hashlib
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -28,6 +30,7 @@ import struct
 import sys
 import time
 import tomllib
+from datetime import datetime
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -38,6 +41,7 @@ MIN_SECONDS = 2
 MAX_LIVE_PER_GADGET = 4
 MIN_KEY_LENGTH = 24
 RATES = (8000, 12000, 16000, 24000, 48000)
+UPLOAD_TYPES = (".m4a", ".mp3", ".wav", ".ogg", ".opus", ".webm", ".flac", ".mp4")
 
 
 def log(message):
@@ -153,7 +157,7 @@ def ogg_seconds(path):
 # ---- config ----------------------------------------------------------------------------------------------------
 DEFAULTS = {
     "server": {"host": "0.0.0.0", "port": 8750, "data_dir": "data", "idle_finish_seconds": 600, "max_hours": 6,
-               "keep_audio_days": 0},
+               "keep_audio_days": 0, "max_upload_mb": 500},
     "app": {"key": ""},
     "transcribe": {"url": "", "model": "whisper-1", "key_env": "BAKTRAQ_TRANSCRIBE_KEY", "language": "",
                    "timeout_seconds": 1800, "retry_seconds": 60, "max_tries": 20},
@@ -211,11 +215,36 @@ def clock(seconds):
 
 def transcript_markdown(meta, text):
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(meta["started"]))
-    lines = ["# Recording %s" % when, "", "- Length: %s" % clock(meta["seconds"]), "- Gadget: %s" % meta["gadget"]]
+    title = " ".join(str(meta.get("title", "")).split())
+    lines = ["# " + (title if title else "Recording %s" % when), ""]
+    if title:
+        lines.append("- Recorded: %s" % when)
+    lines.append("- Length: %s" % clock(meta["seconds"]))
+    lines.append("- Recorded on: %s" % ("the phone" if meta.get("source") == "phone" else "gadget %s" % meta.get("gadget", "")))
     if meta.get("marks"):
         lines.append("- Bookmarks: " + ", ".join(clock(m) for m in meta["marks"]))
     lines += ["", "## Transcript", "", text.strip() if text and text.strip() else "_No speech was found in this recording._", ""]
     return "\n".join(lines)
+
+
+class _TooLarge(web.HTTPClientError):
+    status_code = 413
+
+
+_FAILS = {400: web.HTTPBadRequest, 401: web.HTTPUnauthorized, 404: web.HTTPNotFound, 413: _TooLarge}
+
+
+def api_fail(status, code, sentence):
+    """An error for the phone app: JSON with a plain sentence and a short code. Raise what this returns."""
+    return _FAILS[status](text=json.dumps({"error": sentence, "code": code}), content_type="application/json")
+
+
+def parse_when(text):
+    """'2026-12-24T17:30:00Z' -> seconds since 1970, or None."""
+    try:
+        return int(datetime.fromisoformat(str(text).strip().replace("Z", "+00:00")).timestamp())
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 class Session:
@@ -238,6 +267,7 @@ class Receiver:
         self.sessions = {}
         self.wake = asyncio.Event()
         self.next_try = {}
+        self.seen = {}          # gadget name -> when it last talked to us (since this start)
 
     # ---- who is calling ---------------------------------------------------------------------------------------
     @staticmethod
@@ -254,15 +284,16 @@ class Receiver:
         if found is None:
             await asyncio.sleep(1)
             raise web.HTTPUnauthorized(text="Unknown gadget key.")
+        self.seen[found] = time.time()
         return found
 
     async def require_app(self, request):
         key, supplied = self.cfg["app"]["key"], self.bearer(request)
         if not key:
-            raise web.HTTPNotFound()
+            raise api_fail(404, "NOT_FOUND", "The app's access is switched off on this server.")
         if not supplied or not secrets.compare_digest(supplied.encode(), key.encode()):
             await asyncio.sleep(1)
-            raise web.HTTPUnauthorized(text="Unknown app key.")
+            raise api_fail(401, "BAD_KEY", "That key is not this server's app key.")
 
     # ---- the gadget's connection ------------------------------------------------------------------------------
     async def record(self, request):
@@ -276,7 +307,7 @@ class Receiver:
                 if msg.type == WSMsgType.BINARY:
                     if session and session.ogg.seconds < max_seconds:
                         session.ogg.write(msg.data)
-                        session.last_seen = time.time()
+                        session.last_seen = self.seen[gadget] = time.time()
                 elif msg.type == WSMsgType.TEXT:
                     try:
                         data = json.loads(msg.data)
@@ -327,7 +358,7 @@ class Receiver:
             session.path.unlink(missing_ok=True)
             log("dropped %s: %ds is too short" % (session.id, seconds))
             return seconds
-        self.write_meta(session.path, {"id": session.id, "gadget": session.gadget, "seconds": seconds,
+        self.write_meta(session.path, {"id": session.id, "source": "gadget", "gadget": session.gadget, "seconds": seconds,
                                        "marks": session.marks, "started": int(session.started)})
         log("finished %s: %s, %d bytes" % (session.id, clock(seconds), session.path.stat().st_size))
         self.wake.set()
@@ -335,6 +366,7 @@ class Receiver:
 
     def write_meta(self, audio, meta):
         meta.setdefault("status", "recorded")
+        meta["audio"] = audio.name
         meta["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(meta["started"]))
         tmp = audio.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(meta), encoding="utf-8")
@@ -353,7 +385,8 @@ class Receiver:
         if t["language"]:
             form.add_field("language", t["language"])
         with open(audio, "rb") as fh:
-            form.add_field("file", fh, filename=audio.name, content_type="audio/ogg")
+            form.add_field("file", fh, filename=audio.name,
+                           content_type=mimetypes.guess_type(audio.name)[0] or "application/octet-stream")
             async with client.post(t["url"], data=form, headers=headers,
                                    timeout=ClientTimeout(total=float(t["timeout_seconds"]))) as r:
                 body = await r.text()
@@ -372,7 +405,8 @@ class Receiver:
         msg["Subject"] = "Recording %s (%s)" % (time.strftime("%Y-%m-%d %H:%M", time.localtime(meta["started"])), clock(meta["seconds"]))
         msg.set_content(markdown)
         if e["attach_audio"] and audio.exists() and audio.stat().st_size < 20 * 1024 * 1024:
-            msg.add_attachment(audio.read_bytes(), maintype="audio", subtype="ogg", filename=audio.name)
+            kind = (mimetypes.guess_type(audio.name)[0] or "audio/ogg").split("/")
+            msg.add_attachment(audio.read_bytes(), maintype=kind[0], subtype=kind[1], filename=audio.name)
         with smtplib.SMTP(e["host"], int(e["port"]), timeout=60) as smtp:
             if e["starttls"]:
                 smtp.starttls()
@@ -381,9 +415,15 @@ class Receiver:
                 smtp.login(e["user"], password)
             smtp.send_message(msg)
 
+    def save_transcript(self, meta_path, meta, text):
+        for suffix, content in ((".txt", text.strip() + "\n"), (".md", transcript_markdown(meta, text))):
+            tmp = meta_path.with_suffix(suffix + ".tmp")
+            tmp.write_text(content, encoding="utf-8")
+            os.replace(tmp, meta_path.with_suffix(suffix))
+
     async def process(self, client, meta_path):
-        audio = meta_path.with_suffix(".ogg")
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        audio = self.audio_of(meta_path, meta)
         if meta.get("status") == "recorded":
             if self.cfg["transcribe"]["url"]:
                 text = await self.transcribe(client, audio)
@@ -391,13 +431,11 @@ class Receiver:
             else:
                 text, meta["status"] = None, "saved"
             if text is not None:
-                tmp = audio.with_suffix(".md.tmp")
-                tmp.write_text(transcript_markdown(meta, text), encoding="utf-8")
-                os.replace(tmp, audio.with_suffix(".md"))
+                self.save_transcript(meta_path, meta, text)
             self.write_meta(audio, meta)
             log("%s: %s" % (meta["id"], meta["status"]))
         if self.cfg["email"]["enabled"] and not meta.get("emailed") and meta["status"] in ("transcribed", "saved"):
-            md = audio.with_suffix(".md")
+            md = meta_path.with_suffix(".md")
             body = md.read_text(encoding="utf-8") if md.exists() else transcript_markdown(meta, "(No transcript: transcription is switched off.)")
             await asyncio.to_thread(self.send_email, meta, body, audio)
             meta["emailed"] = True
@@ -430,8 +468,12 @@ class Receiver:
             log("recovered a recording cut off by a restart: %s" % clock(seconds))
         keep = float(self.cfg["server"]["keep_audio_days"])
         if keep > 0:
-            for audio in self.folder.glob("*.ogg"):
-                if audio not in live and audio.with_suffix(".json").exists() and now - audio.stat().st_mtime > keep * 86400:
+            for meta_path in self.folder.glob("*.json"):
+                try:
+                    audio = self.audio_of(meta_path, json.loads(meta_path.read_text(encoding="utf-8")))
+                except (OSError, ValueError):
+                    continue
+                if audio.exists() and now - audio.stat().st_mtime > keep * 86400:
                     audio.unlink(missing_ok=True)
 
     async def worker(self, client):
@@ -462,7 +504,7 @@ class Receiver:
                         meta["tries"] = int(meta.get("tries", 0)) + 1
                         if meta["tries"] >= int(t["max_tries"]):
                             meta["status"] = "failed"
-                        self.write_meta(meta_path.with_suffix(".ogg"), meta)
+                        self.write_meta(self.audio_of(meta_path, meta), meta)
                         self.next_try[meta_path.name] = time.time() + float(t["retry_seconds"])
                         reason = str(e) if isinstance(e, RuntimeError) else type(e).__name__
                         log("%s: step failed (%s), try %d%s" % (meta.get("id"), reason, meta["tries"],
@@ -471,46 +513,143 @@ class Receiver:
                 log("worker: %s" % type(e).__name__)
 
     # ---- the phone app's read-only API ------------------------------------------------------------------------
+    def audio_of(self, meta_path, meta):
+        name = str(meta.get("audio", ""))
+        return self.folder / name if name and Path(name).name == name else meta_path.with_suffix(".ogg")
+
     def find(self, rid):
         if not ID_RE.match(rid):
-            raise web.HTTPNotFound()
+            raise api_fail(404, "NOT_FOUND", "There is no such recording.")
         for meta_path in self.folder.glob("*_%s.json" % rid):
             return meta_path, json.loads(meta_path.read_text(encoding="utf-8"))
-        raise web.HTTPNotFound()
+        raise api_fail(404, "NOT_FOUND", "There is no such recording.")
 
     @staticmethod
     def public(meta, has_transcript):
-        return {"id": meta["id"], "gadget": meta.get("gadget", ""), "started_at": meta.get("started_at", ""),
+        return {"id": meta["id"], "source": meta.get("source", "gadget"), "gadget": meta.get("gadget", ""),
+                "title": meta.get("title", ""), "started_at": meta.get("started_at", ""),
                 "seconds": meta.get("seconds", 0), "bookmarks": meta.get("marks", []), "status": meta.get("status", ""),
                 "has_transcript": has_transcript}
 
+    def live(self):
+        return [{"id": s.id, "gadget": s.gadget, "seconds": int(s.ogg.seconds)} for s in self.sessions.values()]
+
+    async def api_status(self, request):
+        await self.require_app(request)
+        now, live = time.time(), self.live()
+        gadgets = []
+        for name in sorted(self.cfg["gadgets"]):
+            recording = next(({"id": x["id"], "seconds": x["seconds"]} for x in live if x["gadget"] == name), None)
+            seen = self.seen.get(name)
+            gadgets.append({"name": name, "seen_seconds_ago": None if seen is None else max(0, int(now - seen)),
+                            "recording": recording})
+        return web.json_response({"server": "baktraq", "api": 1, "transcription": bool(self.cfg["transcribe"]["url"]),
+                                  "gadgets": gadgets})
+
     async def api_list(self, request):
         await self.require_app(request)
+        source = request.query.get("source", "")
+        try:
+            limit = max(1, min(500, int(request.query.get("limit", "100"))))
+        except ValueError:
+            limit = 100
         items = []
         for meta_path in sorted(self.folder.glob("*.json"), reverse=True):
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            items.append(self.public(meta, meta_path.with_suffix(".md").exists()))
-        live = [{"id": s.id, "gadget": s.gadget, "seconds": int(s.ogg.seconds)} for s in self.sessions.values()]
-        return web.json_response({"recordings": items[:500], "recording_now": live})
+            if source in ("gadget", "phone") and meta.get("source", "gadget") != source:
+                continue
+            items.append(self.public(meta, meta_path.with_suffix(".txt").exists()))
+        items.sort(key=lambda item: item["started_at"], reverse=True)
+        return web.json_response({"recordings": items[:limit], "recording_now": self.live()})
 
     async def api_one(self, request):
         await self.require_app(request)
         meta_path, meta = self.find(request.match_info["id"])
-        md = meta_path.with_suffix(".md")
-        out = self.public(meta, md.exists())
+        txt, md = meta_path.with_suffix(".txt"), meta_path.with_suffix(".md")
+        out = self.public(meta, txt.exists())
+        out["transcript"] = txt.read_text(encoding="utf-8").strip() if txt.exists() else ""
         out["transcript_markdown"] = md.read_text(encoding="utf-8") if md.exists() else ""
         return web.json_response(out)
 
     async def api_audio(self, request):
         await self.require_app(request)
-        meta_path, _ = self.find(request.match_info["id"])
-        audio = meta_path.with_suffix(".ogg")
+        meta_path, meta = self.find(request.match_info["id"])
+        audio = self.audio_of(meta_path, meta)
         if not audio.exists():
-            raise web.HTTPNotFound()
-        return web.FileResponse(audio, headers={"Content-Type": "audio/ogg"})
+            raise api_fail(404, "NOT_FOUND", "The audio for this recording is no longer kept.")
+        return web.FileResponse(audio, headers={"Content-Type": mimetypes.guess_type(audio.name)[0] or "application/octet-stream"})
+
+    async def api_upload(self, request):
+        """A recording made on the phone. Sending the same client_id again returns the one already here."""
+        await self.require_app(request)
+        if not request.content_type.startswith("multipart/"):
+            raise api_fail(400, "MISSING_FIELD", "Send the recording as a form with an audio file.")
+        limit = int(float(self.cfg["server"]["max_upload_mb"]) * 1024 * 1024)
+        fields, part_path, suffix, size = {}, None, "", 0
+        try:
+            reader = await request.multipart()
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                if part.name == "audio" and part_path is None:
+                    suffix = Path(part.filename or "").suffix.lower()
+                    if suffix not in UPLOAD_TYPES:
+                        raise api_fail(400, "BAD_FILE", "That kind of file is not accepted. Use one of: %s."
+                                       % ", ".join(t[1:] for t in UPLOAD_TYPES))
+                    part_path = self.folder / ("upload-%s.part" % secrets.token_hex(8))
+                    with open(part_path, "wb") as fh:
+                        while True:
+                            chunk = await part.read_chunk(1 << 16)
+                            if not chunk:
+                                break
+                            size += len(chunk)
+                            if size > limit:
+                                raise api_fail(413, "TOO_LARGE", "That recording is larger than this server accepts (%d MB)."
+                                               % (limit // (1024 * 1024)))
+                            fh.write(chunk)
+                elif part.name in ("client_id", "started_at", "duration_sec", "title", "bookmarks", "transcript"):
+                    raw = await part.read_chunk(2 * 1024 * 1024)
+                    if not part.at_eof():
+                        raise api_fail(413, "TOO_LARGE", "One of the text fields is too long.")
+                    fields[part.name] = raw.decode("utf-8", "replace").strip()
+                else:
+                    await part.release()
+            if part_path is None or size == 0:
+                raise api_fail(400, "MISSING_FIELD", "The audio file is missing.")
+            started = parse_when(fields.get("started_at", ""))
+            if started is None:
+                raise api_fail(400, "MISSING_FIELD", "started_at is missing or not a time like 2026-01-31T17:30:00Z.")
+            try:
+                seconds = max(0, int(float(fields.get("duration_sec", ""))))
+            except ValueError:
+                raise api_fail(400, "MISSING_FIELD", "duration_sec is missing or not a number.")
+            client_id = fields.get("client_id", "")[:64]
+            rid = hashlib.sha256(client_id.encode()).hexdigest()[:16] if client_id else secrets.token_hex(8)
+            for existing in self.folder.glob("*_%s.json" % rid):
+                meta = json.loads(existing.read_text(encoding="utf-8"))
+                return web.json_response({"id": rid, "status": meta.get("status", ""), "already_here": True})
+            marks = sorted({int(m) for m in re.findall(r"\d+", fields.get("bookmarks", ""))})[:500]
+            audio = self.folder / ("%s_%s%s" % (time.strftime("%Y-%m-%d_%H%M%S", time.localtime(started)), rid, suffix))
+            os.replace(part_path, audio)
+            part_path = None
+            meta = {"id": rid, "source": "phone", "gadget": "", "seconds": seconds, "marks": marks, "started": started,
+                    "title": " ".join(fields.get("title", "").split())[:200]}
+            if fields.get("transcript"):
+                meta["status"] = "transcribed"
+                meta["transcript_from"] = "phone"
+                self.save_transcript(audio.with_suffix(".json"), meta, fields["transcript"])
+            self.write_meta(audio, meta)
+            log("received %s from the phone: %s, %d bytes%s" % (rid, clock(seconds), size,
+                                                               ", with its transcript" if fields.get("transcript") else ""))
+            self.wake.set()
+            return web.json_response({"id": rid, "status": meta["status"]})
+        finally:
+            if part_path is not None:
+                part_path.unlink(missing_ok=True)
 
 
 RECEIVER = web.AppKey("receiver", Receiver)
@@ -526,6 +665,8 @@ def make_app(cfg):
     app[RECEIVER] = rec
     app.router.add_get("/health", health)
     app.router.add_get("/record/", rec.record)
+    app.router.add_get("/api/status", rec.api_status)
+    app.router.add_post("/api/upload", rec.api_upload)
     app.router.add_get("/api/recordings", rec.api_list)
     app.router.add_get("/api/recordings/{id}", rec.api_one)
     app.router.add_get("/api/recordings/{id}/audio", rec.api_audio)

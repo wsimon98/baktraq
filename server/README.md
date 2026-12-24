@@ -73,15 +73,22 @@ python tools/pretend_gadget.py ws://localhost:8750/record/ speech.ogg --drop
 
 ## For the phone app
 
-Set `[app] key` and the app can read from the server:
+Set `[app] key` and the app can read from the server and send it recordings made on the phone:
 
 | Address | Gives |
 |---|---|
-| `GET /api/recordings` | the list, newest first, and anything being recorded right now |
+| `GET /api/status` | each gadget: when it was last seen and whether it is recording now |
+| `GET /api/recordings` | the list, newest first (`?source=gadget` or `?source=phone` to narrow it) |
 | `GET /api/recordings/<id>` | one recording's details and its transcript |
 | `GET /api/recordings/<id>/audio` | the audio file |
+| `POST /api/upload` | takes a recording from the phone |
 
-All three need the header `Authorization: Bearer <app key>`. A gadget key does not work here, and the app key cannot record. With no app key set, these addresses are off.
+All need the header `Authorization: Bearer <app key>`. A gadget key does not work here, and the app key cannot record as a gadget. With no app key set, these addresses are off. Errors come back as JSON with a plain sentence and a short code.
+
+`POST /api/upload` is a form with the file as `audio` (m4a, mp3, wav, ogg, opus, webm, flac or mp4) and the fields `started_at` (like `2026-01-31T17:30:00Z`), `duration_sec`, and optionally `client_id`, `title`, `bookmarks` (seconds, comma separated) and `transcript`.
+
+- If the phone sends its own `transcript`, the server keeps it and does not transcribe the audio again.
+- Sending the same `client_id` twice does not make a second copy, so a retry after a lost connection is safe.
 
 ## How the gadget talks to it
 
@@ -101,15 +108,18 @@ The gadget opens a websocket to `/record/` with the header `Authorization: Beare
 
 ## What is tested
 
-`python -m unittest discover -s tests -v` runs 11 tests against a pretend gadget, a pretend speech-to-text service and a pretend mail server, all on the same computer:
+`python -m unittest discover -s tests -v` runs 15 tests against a pretend gadget, a pretend phone app, a pretend speech-to-text service and a pretend mail server, all on the same computer:
 
 - A recording with a dropped connection and a bookmark comes out as one valid Ogg Opus file of the right length, with a transcript and an email.
 - A wrong or missing key is refused. One gadget cannot take over another's recording.
 - A failing speech-to-text address is retried, and given up on after the limit, with the audio kept.
 - With speech-to-text off, the audio is still saved.
 - A gadget that never comes back, and a file left by a restart, are both finished and processed.
+- A phone upload with its own transcript is kept as sent and not transcribed again; one without is transcribed; a repeat is not stored twice.
+- Uploads with a wrong key, a wrong file type, missing fields or too large a file are refused and leave nothing behind.
+- The status call shows each gadget and a recording in progress.
 - The example config is refused until its key is replaced; bad configs are refused with a reason.
 
 Also done by hand: the real server was started, a 13-second spoken test file was played through it with `pretend_gadget.py --drop`, and `ffmpeg` decoded the result cleanly at 13.3 seconds.
 
-**Not tested yet:** a real gadget, a real speech-to-text service, a real mail server, the Docker file, and long recordings (hours).
+**Not tested yet:** a real gadget, the real phone app, a real speech-to-text service, a real mail server, the Docker file, and long recordings (hours).
