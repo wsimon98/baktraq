@@ -38,6 +38,7 @@ Nothing here is promised by a date. It is the order things are being built in.
 - [ ] Live captions of the gadget's recording in the app (the app already shows that the gadget is recording, and for how long)
 - [ ] Sharing a transcript with one tap
 - [ ] More notebook and note-app destinations
+- [ ] A second gadget: the AIPI Lite EVO. Not started; nobody here has one yet
 
 ## Not decided yet
 
