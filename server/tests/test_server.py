@@ -426,6 +426,75 @@ to = "me@example.com"
         self.assertEqual((await self.get("/api/status", headers={}))[0], 401)
 
 
+    # ---- the phone turns the gadget's recordings into text ---------------------------------------------------------
+    async def post(self, path, body):
+        async with self.client.post(self.server.make_url(path), json=body, headers=self.APP) as r:
+            return r.status, await r.json()
+
+    async def test_recording_waits_for_the_phone_which_hands_in_the_text(self):
+        await self.start(email=True, extra='by = "phone"')
+        await self.record(packets=100)
+        await asyncio.sleep(1.0)
+        self.assertEqual(self.heard, [], "in phone mode the server leaves the recording alone")
+        self.assertEqual(self.mail.messages, [])
+        _, status = await self.get("/api/status")
+        self.assertEqual((status["transcriber"], status["waiting_for_phone"]), ("phone", 1))
+        _, waiting = await self.get("/api/recordings?status=waiting_for_phone")
+        (item,) = waiting["recordings"]
+        self.assertEqual((item["status"], item["seconds"], item["has_transcript"]), ("waiting_for_phone", 6, False))
+        self.assertTrue(1700 < item["expires_in"] <= 1800 and item["bytes"] > 2000)
+        async with self.client.get(self.server.make_url("/api/recordings/%s/audio" % item["id"]), headers=self.APP) as r:
+            self.assertEqual((await r.read())[:4], b"OggS")
+        code, got = await self.post("/api/recordings/%s/transcript" % item["id"], {"transcript": "Said on the phone.", "title": "Walk"})
+        self.assertEqual((code, got["status"]), (200, "transcribed"))
+        await self.wait_for(lambda: self.mail.messages)
+        self.assertEqual(self.heard, [])
+        _, one = await self.get("/api/recordings/" + item["id"])
+        self.assertEqual((one["status"], one["transcript"], one["title"]), ("transcribed", "Said on the phone.", "Walk"))
+        self.assertNotIn("expires_in", one)
+        # handing it in again (a retry) is fine; a missing text is not
+        self.assertEqual((await self.post("/api/recordings/%s/transcript" % item["id"], {"transcript": "Said on the phone."}))[0], 200)
+        code, got = await self.post("/api/recordings/%s/transcript" % item["id"], {"text": "x"})
+        self.assertEqual((code, got["code"]), (400, "MISSING_FIELD"))
+        _, status = await self.get("/api/status")
+        self.assertEqual(status["waiting_for_phone"], 0)
+
+    async def test_phone_never_comes_so_the_server_does_it_and_a_late_phone_is_told(self):
+        await self.start(extra='by = "phone"\nhold_minutes = 0.03')
+        rid = "aabbccdd0011"
+        await self.record(packets=100)
+        _, one = await self.get("/api/recordings/" + rid)
+        self.assertEqual(one["status"], "waiting_for_phone")
+        await self.wait_for(lambda: self.metas() and self.metas()[0]["status"] == "transcribed", seconds=8)
+        self.assertEqual(len(self.heard), 1)
+        code, got = await self.post("/api/recordings/%s/transcript" % rid, {"transcript": "Too late."})
+        self.assertEqual((code, got["code"]), (409, "ALREADY_DONE"))
+        _, one = await self.get("/api/recordings/" + rid)
+        self.assertEqual(one["transcript"], "Hello from the test transcript.")
+
+    async def test_switching_between_phone_and_server_from_the_app(self):
+        await self.start()
+        _, status = await self.get("/api/status")
+        self.assertEqual(status["transcriber"], "server")
+        self.assertEqual(await self.post("/api/transcriber", {"mode": "phone"}), (200, {"transcriber": "phone"}))
+        code, got = await self.post("/api/transcriber", {"mode": "cloud"})
+        self.assertEqual((code, got["code"]), (400, "MISSING_FIELD"))
+        rid = "aabbccdd0011"
+        await self.record(packets=100)
+        await asyncio.sleep(0.8)
+        self.assertEqual(self.heard, [])
+        self.assertEqual(json.loads((self.folder.parent / "state.json").read_text())["transcriber"], "phone")
+        self.assertEqual(bs.Receiver(self.cfg).transcriber(), "phone", "the choice survives a restart")
+        # a phone upload is not held: it is the phone's own recording
+        await self.upload(started_at="2026-03-05T08:00:00Z", duration_sec=30)
+        await self.wait_for(lambda: len(self.heard) == 1)
+        self.assertEqual(self.heard[0]["name"].rsplit(".", 1)[1], "m4a")
+        # switching back releases what was waiting
+        await self.post("/api/transcriber", {"mode": "server"})
+        await self.wait_for(lambda: len(self.heard) == 2)
+        _, one = await self.get("/api/recordings/" + rid)
+        self.assertEqual(one["status"], "transcribed")
+
 class ConfigTests(unittest.TestCase):
     def load(self, text):
         with tempfile.TemporaryDirectory() as tmp:

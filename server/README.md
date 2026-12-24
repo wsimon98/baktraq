@@ -82,6 +82,8 @@ Set `[app] key` and the app can read from the server and send it recordings made
 | `GET /api/recordings/<id>` | one recording's details and its transcript |
 | `GET /api/recordings/<id>/audio` | the audio file |
 | `POST /api/upload` | takes a recording from the phone |
+| `POST /api/transcriber` | chooses who transcribes the gadget's recordings: `{"mode": "phone"}` or `{"mode": "server"}` |
+| `POST /api/recordings/<id>/transcript` | the phone hands in the text it made: `{"transcript": "..."}` |
 
 All need the header `Authorization: Bearer <app key>`. A gadget key does not work here, and the app key cannot record as a gadget. With no app key set, these addresses are off. Errors come back as JSON with a plain sentence and a short code.
 
@@ -89,6 +91,10 @@ All need the header `Authorization: Bearer <app key>`. A gadget key does not wor
 
 - If the phone sends its own `transcript`, the server keeps it and does not transcribe the audio again.
 - Sending the same `client_id` twice does not make a second copy, so a retry after a lost connection is safe.
+
+## Letting the phone do the transcribing
+
+Set `by = "phone"` under `[transcribe]`, or flip the switch in the app. A finished gadget recording then waits (`waiting_for_phone`) for the app to fetch the audio, transcribe it on the phone and hand the text back. If the phone has not done so within `hold_minutes` (30), the server transcribes it itself, or just saves it if it has no speech-to-text address. Recordings the phone uploads are never held.
 
 ## How the gadget talks to it
 
@@ -108,7 +114,7 @@ The gadget opens a websocket to `/record/` with the header `Authorization: Beare
 
 ## What is tested
 
-`python -m unittest discover -s tests -v` runs 15 tests against a pretend gadget, a pretend phone app, a pretend speech-to-text service and a pretend mail server, all on the same computer:
+`python -m unittest discover -s tests -v` runs 18 tests against a pretend gadget, a pretend phone app, a pretend speech-to-text service and a pretend mail server, all on the same computer:
 
 - A recording with a dropped connection and a bookmark comes out as one valid Ogg Opus file of the right length, with a transcript and an email.
 - A wrong or missing key is refused. One gadget cannot take over another's recording.
@@ -118,6 +124,7 @@ The gadget opens a websocket to `/record/` with the header `Authorization: Beare
 - A phone upload with its own transcript is kept as sent and not transcribed again; one without is transcribed; a repeat is not stored twice.
 - Uploads with a wrong key, a wrong file type, missing fields or too large a file are refused and leave nothing behind.
 - The status call shows each gadget and a recording in progress.
+- In phone mode a gadget recording waits, the phone's text is kept and emailed, a phone that never comes is covered by the server, and the switch survives a restart.
 - The example config is refused until its key is replaced; bad configs are refused with a reason.
 
 Also done by hand: the real server was started, a 13-second spoken test file was played through it with `pretend_gadget.py --drop`, and `ffmpeg` decoded the result cleanly at 13.3 seconds.

@@ -160,7 +160,7 @@ DEFAULTS = {
                "keep_audio_days": 0, "max_upload_mb": 500},
     "app": {"key": ""},
     "transcribe": {"url": "", "model": "whisper-1", "key_env": "BAKTRAQ_TRANSCRIBE_KEY", "language": "",
-                   "timeout_seconds": 1800, "retry_seconds": 60, "max_tries": 20},
+                   "timeout_seconds": 1800, "retry_seconds": 60, "max_tries": 20, "by": "server", "hold_minutes": 30},
     "email": {"enabled": False, "host": "", "port": 587, "starttls": True, "user": "",
               "password_env": "BAKTRAQ_SMTP_PASSWORD", "from": "", "to": "", "attach_audio": False},
 }
@@ -186,6 +186,8 @@ def load_config(path):
         gadgets[name] = key
     if not gadgets:
         raise ConfigError("config: add at least one [[gadget]] with a name and a key (make a key with: newkey).")
+    if cfg["transcribe"]["by"] not in ("server", "phone"):
+        raise ConfigError('config: [transcribe] by must be "server" or "phone".')
     if len(set(gadgets.values())) != len(gadgets):
         raise ConfigError("config: every gadget needs its own key.")
     cfg["gadgets"] = gadgets
@@ -231,7 +233,7 @@ class _TooLarge(web.HTTPClientError):
     status_code = 413
 
 
-_FAILS = {400: web.HTTPBadRequest, 401: web.HTTPUnauthorized, 404: web.HTTPNotFound, 413: _TooLarge}
+_FAILS = {400: web.HTTPBadRequest, 401: web.HTTPUnauthorized, 404: web.HTTPNotFound, 409: web.HTTPConflict, 413: _TooLarge}
 
 
 def api_fail(status, code, sentence):
@@ -268,6 +270,31 @@ class Receiver:
         self.wake = asyncio.Event()
         self.next_try = {}
         self.seen = {}          # gadget name -> when it last talked to us (since this start)
+        self.busy = set()       # recordings the worker is on right now
+        self.state_path = Path(cfg["server"]["data_dir"]) / "state.json"
+        try:
+            self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.state = {}
+
+    # ---- who turns a gadget's recording into text: this server, or the phone -----------------------------------
+    def transcriber(self):
+        mode = self.state.get("transcriber") or self.cfg["transcribe"]["by"]
+        return "phone" if mode == "phone" else "server"
+
+    def set_transcriber(self, mode):
+        self.state["transcriber"] = mode
+        tmp = self.state_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self.state), encoding="utf-8")
+        os.replace(tmp, self.state_path)
+        self.wake.set()
+
+    def hold_left(self, meta):
+        """Seconds a finished gadget recording still waits for the phone to transcribe it; 0 when it does not wait."""
+        if self.transcriber() != "phone" or meta.get("status") != "recorded" or meta.get("source", "gadget") != "gadget":
+            return 0
+        until = float(meta.get("ready", 0)) + float(self.cfg["transcribe"]["hold_minutes"]) * 60
+        return max(0, int(until - time.time() + 0.999))
 
     # ---- who is calling ---------------------------------------------------------------------------------------
     @staticmethod
@@ -366,6 +393,7 @@ class Receiver:
 
     def write_meta(self, audio, meta):
         meta.setdefault("status", "recorded")
+        meta.setdefault("ready", int(time.time()))
         meta["audio"] = audio.name
         meta["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(meta["started"]))
         tmp = audio.with_suffix(".json.tmp")
@@ -444,7 +472,7 @@ class Receiver:
 
     def needs_work(self, meta):
         if meta.get("status") == "recorded":
-            return True
+            return self.hold_left(meta) == 0
         return bool(self.cfg["email"]["enabled"]) and not meta.get("emailed") and meta.get("status") in ("transcribed", "saved")
 
     async def tidy(self):
@@ -494,6 +522,7 @@ class Receiver:
                     if not self.needs_work(meta) or time.time() < self.next_try.get(meta_path.name, 0):
                         continue
                     try:
+                        self.busy.add(meta.get("id"))
                         await self.process(client, meta_path)
                         self.next_try.pop(meta_path.name, None)
                     except Exception as e:
@@ -509,6 +538,8 @@ class Receiver:
                         reason = str(e) if isinstance(e, RuntimeError) else type(e).__name__
                         log("%s: step failed (%s), try %d%s" % (meta.get("id"), reason, meta["tries"],
                                                                ", giving up" if meta["status"] == "failed" else ", will retry"))
+                    finally:
+                        self.busy.discard(meta.get("id"))
             except Exception as e:
                 log("worker: %s" % type(e).__name__)
 
@@ -524,12 +555,16 @@ class Receiver:
             return meta_path, json.loads(meta_path.read_text(encoding="utf-8"))
         raise api_fail(404, "NOT_FOUND", "There is no such recording.")
 
-    @staticmethod
-    def public(meta, has_transcript):
-        return {"id": meta["id"], "source": meta.get("source", "gadget"), "gadget": meta.get("gadget", ""),
-                "title": meta.get("title", ""), "started_at": meta.get("started_at", ""),
-                "seconds": meta.get("seconds", 0), "bookmarks": meta.get("marks", []), "status": meta.get("status", ""),
-                "has_transcript": has_transcript}
+    def public(self, meta, meta_path):
+        out = {"id": meta["id"], "source": meta.get("source", "gadget"), "gadget": meta.get("gadget", ""),
+               "title": meta.get("title", ""), "started_at": meta.get("started_at", ""),
+               "seconds": meta.get("seconds", 0), "bookmarks": meta.get("marks", []), "status": meta.get("status", ""),
+               "has_transcript": meta_path.with_suffix(".txt").exists()}
+        left = self.hold_left(meta)
+        if left:
+            audio = self.audio_of(meta_path, meta)
+            out.update(status="waiting_for_phone", expires_in=left, bytes=audio.stat().st_size if audio.exists() else 0)
+        return out
 
     def live(self):
         return [{"id": s.id, "gadget": s.gadget, "seconds": int(s.ogg.seconds)} for s in self.sessions.values()]
@@ -543,12 +578,54 @@ class Receiver:
             seen = self.seen.get(name)
             gadgets.append({"name": name, "seen_seconds_ago": None if seen is None else max(0, int(now - seen)),
                             "recording": recording})
+        waiting = 0
+        for meta_path in self.folder.glob("*.json"):
+            try:
+                waiting += 1 if self.hold_left(json.loads(meta_path.read_text(encoding="utf-8"))) else 0
+            except (OSError, ValueError):
+                continue
         return web.json_response({"server": "baktraq", "api": 1, "transcription": bool(self.cfg["transcribe"]["url"]),
-                                  "gadgets": gadgets})
+                                  "transcriber": self.transcriber(), "waiting_for_phone": waiting, "gadgets": gadgets})
+
+    async def api_transcriber(self, request):
+        """Choose who turns the gadget's recordings into text: {"mode": "phone"} or {"mode": "server"}."""
+        await self.require_app(request)
+        try:
+            mode = (await request.json()).get("mode")
+        except (ValueError, AttributeError):
+            mode = None
+        if mode not in ("phone", "server"):
+            raise api_fail(400, "MISSING_FIELD", 'Send {"mode": "phone"} or {"mode": "server"}.')
+        self.set_transcriber(mode)
+        log("gadget recordings are now turned into text by the %s" % mode)
+        return web.json_response({"transcriber": mode})
+
+    async def api_transcript(self, request):
+        """The phone hands in the text of a recording it transcribed itself."""
+        await self.require_app(request)
+        meta_path, meta = self.find(request.match_info["id"])
+        try:
+            body = await request.json()
+            text = body["transcript"]
+            if not isinstance(text, str):
+                raise KeyError
+        except (ValueError, KeyError, TypeError):
+            raise api_fail(400, "MISSING_FIELD", 'Send {"transcript": "the text"}.')
+        if meta.get("transcript_from") != "phone" and (meta["id"] in self.busy or meta_path.with_suffix(".txt").exists()):
+            raise api_fail(409, "ALREADY_DONE", "The server has already turned this recording into text.")
+        if isinstance(body.get("title"), str) and body["title"].strip():
+            meta["title"] = " ".join(body["title"].split())[:200]
+        meta.update(status="transcribed", transcript_from="phone")
+        self.save_transcript(meta_path, meta, text)
+        self.write_meta(self.audio_of(meta_path, meta), meta)
+        self.next_try.pop(meta_path.name, None)
+        log("%s: text handed in by the phone" % meta["id"])
+        self.wake.set()
+        return web.json_response({"id": meta["id"], "status": "transcribed"})
 
     async def api_list(self, request):
         await self.require_app(request)
-        source = request.query.get("source", "")
+        source, status = request.query.get("source", ""), request.query.get("status", "")
         try:
             limit = max(1, min(500, int(request.query.get("limit", "100"))))
         except ValueError:
@@ -561,7 +638,10 @@ class Receiver:
                 continue
             if source in ("gadget", "phone") and meta.get("source", "gadget") != source:
                 continue
-            items.append(self.public(meta, meta_path.with_suffix(".txt").exists()))
+            item = self.public(meta, meta_path)
+            if status and item["status"] != status:
+                continue
+            items.append(item)
         items.sort(key=lambda item: item["started_at"], reverse=True)
         return web.json_response({"recordings": items[:limit], "recording_now": self.live()})
 
@@ -569,7 +649,7 @@ class Receiver:
         await self.require_app(request)
         meta_path, meta = self.find(request.match_info["id"])
         txt, md = meta_path.with_suffix(".txt"), meta_path.with_suffix(".md")
-        out = self.public(meta, txt.exists())
+        out = self.public(meta, meta_path)
         out["transcript"] = txt.read_text(encoding="utf-8").strip() if txt.exists() else ""
         out["transcript_markdown"] = md.read_text(encoding="utf-8") if md.exists() else ""
         return web.json_response(out)
@@ -666,6 +746,8 @@ def make_app(cfg):
     app.router.add_get("/health", health)
     app.router.add_get("/record/", rec.record)
     app.router.add_get("/api/status", rec.api_status)
+    app.router.add_post("/api/transcriber", rec.api_transcriber)
+    app.router.add_post("/api/recordings/{id}/transcript", rec.api_transcript)
     app.router.add_post("/api/upload", rec.api_upload)
     app.router.add_get("/api/recordings", rec.api_list)
     app.router.add_get("/api/recordings/{id}", rec.api_one)

@@ -15,10 +15,17 @@ An Android app. It is a recorder in its own right and the remote control for the
 ## As the gadget's companion
 
 - **Set-up:** put the gadget on a Wi-Fi network from the app, with no typing on a tiny screen.
-- **Status:** when the gadget was last seen, whether it is recording, and whether its network is trusted.
-- **Trust this network:** one button when you are away from home and run your own server.
-- **Its recordings:** a list of what the gadget recorded, with transcripts and summaries.
+- **Status:** when the gadget was last seen and whether it is recording.
+- **Its recordings:** a list of what the gadget recorded, with transcripts.
+- **Receive on the phone:** the gadget can send its recordings straight to the app, so no server is needed.
+- **Trust this network** (planned): one button when you are away from home and run your own server.
 - **Send to your server:** any recording made on the phone can be sent home too, by hand or automatically.
+
+## How it looks
+
+The logo's colours: navy, white and one red dot. It follows the phone's light or dark setting, every button has a word on it, and each permission is asked for at the moment it is needed, with a reason.
+
+The code and how to build it are in [app/](../app/).
 
 ## What you need
 

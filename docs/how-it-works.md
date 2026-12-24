@@ -28,15 +28,16 @@ The gadget sends audio to a **receiver**. There are two kinds.
 | Receiver | Good for | What happens |
 |---|---|---|
 | **The baktraq app** | Most people | The phone receives the audio and transcribes it on the phone. |
-| **Your own server** | People who self-host | The server stores the audio, transcribes it, writes a title and summary, and passes the transcript on. |
+| **Your own server** | People who self-host | The server stores the audio, has it transcribed, and passes the transcript on. (Titles and summaries from the server are planned; the app can already write them.) |
 
 ## Turning speech into text
 
 - **On the phone:** an on-device speech model, so nothing leaves the phone.
 - **On your own server:** whichever speech model you run there.
+- **On the phone, for the server:** a switch in the app. The server then holds each gadget recording for the phone to transcribe, and only does it itself if the phone does not turn up.
 - **A service you pick:** any provider with a standard `/audio/transcriptions` address, using your own key.
 
-If the phone has already made a transcript, it can send that along with the audio so the server does not have to do the work twice.
+If the phone has already made a transcript, it sends that along with the audio, and the server keeps it instead of doing the work twice.
 
 ## Where the transcript ends up
 

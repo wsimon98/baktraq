@@ -31,6 +31,8 @@ key_env = "BAKTRAQ_TRANSCRIBE_KEY"    # the key is read from this environment va
 timeout_seconds = 1800
 retry_seconds = 60
 max_tries = 20
+by = "server"                         # "phone": a gadget recording waits for the phone app to transcribe it
+hold_minutes = 30                     # ...this long; after that the server does it itself. The app can switch this too.
 
 # Optional: email each transcript.
 [email]
