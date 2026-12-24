@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="branding/baktraq-logo.webp" alt="baktraq" width="420">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="branding/baktraq-icon-dark.svg">
+    <img src="branding/baktraq-icon-light.svg" alt="baktraq" width="150">
+  </picture>
 </p>
 
 # baktraq
