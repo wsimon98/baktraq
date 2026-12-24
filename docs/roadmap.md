@@ -17,9 +17,16 @@ Nothing here is promised by a date. It is the order things are being built in.
 
 - [x] The app as a receiver, so the gadget works with only a phone. Works with a real gadget on the same Wi-Fi
 - [x] The gadget finding the phone by itself. Works on a home Wi-Fi; on the phone's hotspot it is written, not tried
-- [x] Recording to the gadget's own storage when no receiver is in reach, with later sync. Works on a real gadget, about 45 minutes fit
+- [x] Recording to the gadget's own storage when no receiver is in reach, with later sync. Works on a real gadget, about 70 minutes fit
 - [x] Nothing lost when a receiver disappears part-way: the gadget keeps what was not confirmed ([protocol](protocol.md), version 2). Works with the server and the app
 - [x] The gadget's own screen: black with the icon, a red frame while recording. Drawn as designed; not yet looked at on the glass
+- [x] Loop on the gadget: double tap, and it listens until you switch it off; a tap keeps the last minutes, a hold records with the minutes before. Works from the test console with the server and the app; the buttons are not yet tried by hand
+- [x] The loop on the phone: a rolling window (4 hours unless changed), "Keep last 5 / 15 / 30 min", wipe. Pieces and keeps work with a real gadget; the screens are not yet checked by eye
+- [x] Live captions of the gadget's audio in the app. The decoder and the recogniser run with a real gadget; nobody has read the captions on the screen yet
+- [x] Chimes on the gadget, and the phone setting how loud it is. The setting arrives; nobody has heard the chimes yet
+- [x] Playing the last half minute on the gadget's speaker. Not yet listened to
+- [x] One line about consent when the app is first opened
+- [ ] Loop battery life, measured
 - [ ] Sending to the phone over Bluetooth, with no Wi-Fi at all (a live microphone link without a network)
 - [ ] The whole set-up from the app, tried by hand: hotspot page, Wi-Fi, "this phone" as the receiver
 - [x] Firmware with no private settings baked in: [firmware/](../firmware/). Flashed and recording on a real gadget; settings go in over USB today, from the app next (written, not tried)
@@ -35,7 +42,8 @@ Nothing here is promised by a date. It is the order things are being built in.
 
 - [ ] A custom wake word chosen in the app
 - [ ] Ask questions about a recording by voice, on the gadget
-- [ ] Live captions of the gadget's recording in the app (the app already shows that the gadget is recording, and for how long)
+- [ ] Bookmarks made inside a loop recording shown in the kept recording (they are sent, the app does not use them yet)
+- [ ] Kept recordings cut out of a loop on the self-hosted server (today only the phone app does that)
 - [ ] Sharing a transcript with one tap
 - [ ] More notebook and note-app destinations
 - [ ] A second gadget: the AIPI Lite EVO. Not started; nobody here has one yet

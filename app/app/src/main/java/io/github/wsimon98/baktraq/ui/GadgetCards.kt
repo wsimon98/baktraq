@@ -30,6 +30,7 @@ import io.github.wsimon98.baktraq.receiver.ReceiverAddresses
 import io.github.wsimon98.baktraq.server.ServerApi
 import io.github.wsimon98.baktraq.server.ServerStatus
 import io.github.wsimon98.baktraq.service.GadgetReceiver
+import io.github.wsimon98.baktraq.service.GadgetLoops
 import io.github.wsimon98.baktraq.util.Fmt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -37,6 +38,57 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val NOTIFY_WHY = "So you can see when the phone is listening for the gadget."
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun LiveGadgetCard(modifier: Modifier = Modifier) {
+    val st by GadgetReceiver.state.collectAsStateWithLifecycle()
+    val live = st.recordings.firstOrNull { !it.madeEarlier } ?: st.recordings.firstOrNull()
+    if (live == null && st.heldMs == 0L) return
+    val ctx = LocalContext.current
+    val p = Bk.colors
+    var confirm by remember { mutableStateOf(false) }
+    val looping = live?.loop == true
+    val ms = st.heldMs + (live?.pieceMs ?: 0L)
+    val minutes = ms / 60000
+    val held = when {
+        minutes >= 60 -> "${minutes / 60} h ${minutes % 60} min"
+        minutes > 0 -> "$minutes min"
+        else -> "${ms / 1000} s"
+    }
+    Column(modifier.fillMaxWidth().padding(vertical = 8.dp).card(p).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (live != null) {
+            SectionLabel(when {
+                live.madeEarlier -> "Receiving a recording made earlier"
+                looping -> "Gadget is looping"
+                else -> "Gadget is recording"
+            })
+            Text(if (looping) "Loop holds $held" else
+                "Time ${Fmt.dur(live.seconds * 1000L)}  ·  Bookmarks ${live.bookmarks}", color = p.ink)
+            if (!live.madeEarlier) {
+                if (!st.captionsAvailable) Text("Install the on-phone model in Settings for live captions",
+                    color = p.text2, fontSize = 13.sp)
+                st.lines.takeLast(3).forEach { Text(it, color = p.ink, fontSize = 14.sp) }
+                if (st.partial.isNotBlank()) Text(st.partial, color = p.text2, fontSize = 14.sp)
+            }
+        } else Text("Loop: $held held", color = p.ink)
+        if (looping || live == null) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                for (n in listOf(5, 15, 30)) {
+                    Pill(if (n == 5) "Keep last 5 min" else "$n min", compact = true,
+                        description = "Keep last $n min") { GadgetLoops.keep(ctx, n) }
+                }
+                Pill("Wipe loop", compact = true, style = PillStyle.Quiet) { confirm = true }
+            }
+            st.loopNote?.let { Text(it, color = p.text2, fontSize = 13.sp) }
+        }
+    }
+    if (confirm) AlertDialog(onDismissRequest = { confirm = false },
+        text = { Text("Delete everything in the loop? Kept recordings stay.") },
+        confirmButton = { TextButton(onClick = { confirm = false; GadgetLoops.wipe(ctx) }) { Text("Wipe loop") } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } })
+}
 
 // ------------------------------------------------------------ receive on this phone
 

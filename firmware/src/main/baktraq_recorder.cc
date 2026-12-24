@@ -34,6 +34,8 @@ constexpr int64_t kAnswerWait = 5 * kSecond;           // for the answer to "sta
 constexpr int64_t kRetry = 3 * kSecond;
 constexpr int64_t kSendStoredEvery = 30 * kSecond;     // then less and less often, to spare the battery
 constexpr int64_t kSendStoredSlowest = 300 * kSecond;
+constexpr int64_t kLoopLookEvery = 30 * kSecond;       // a loop kept on the gadget looks for the receiver this often,
+constexpr int64_t kLoopLookSlowest = 120 * kSecond;    // then less often
 
 int64_t Now() { return esp_timer_get_time(); }
 }  // namespace
@@ -53,11 +55,21 @@ int BaktraqRecorder::Seconds() const {
 
 int BaktraqRecorder::Waiting() { return BaktraqStore::GetInstance().Waiting(); }
 
+int BaktraqRecorder::SecondsSinceReceiver() const {
+    int64_t at = receiver_at_;
+    return at == 0 ? -1 : static_cast<int>((Now() - at) / kSecond);
+}
+
 void BaktraqRecorder::SendSoon() {
     send_soon_ = true;
     if (task_ != nullptr) {
         xTaskNotifyGive(task_);
     }
+}
+
+void BaktraqRecorder::LookForReceiver() {
+    look_ = true;
+    SendSoon();
 }
 
 void BaktraqRecorder::Begin() {
@@ -67,7 +79,10 @@ void BaktraqRecorder::Begin() {
     {
         Settings settings("wifi", false);
         last_good_ = settings.GetString("rec_last");
+        int keep = settings.GetInt("keep_min", 5);
+        keep_minutes_ = keep >= 1 && keep <= 60 ? keep : 5;
     }
+    replay_ = static_cast<uint8_t*>(heap_caps_malloc(kReplayBytes, MALLOC_CAP_SPIRAM));
     xTaskCreate([](void* arg) {
         static_cast<BaktraqRecorder*>(arg)->Task();
         vTaskDelete(NULL);
@@ -92,10 +107,15 @@ void BaktraqRecorder::RingRead(size_t pos, uint8_t* out, size_t len) const {
     memcpy(out + first, ring_, len - first);
 }
 
-size_t BaktraqRecorder::RingEntryLength(size_t pos) const {
+uint16_t BaktraqRecorder::RingEntryHeader(size_t pos) const {
     uint8_t header[2];
     RingRead(pos, header, 2);
-    return header[0] | (header[1] << 8);
+    return static_cast<uint16_t>(header[0] | (header[1] << 8));
+}
+
+size_t BaktraqRecorder::RingEntryLength(size_t pos) const {
+    uint16_t header = RingEntryHeader(pos);
+    return header >= kRingMark ? 0 : header;
 }
 
 void BaktraqRecorder::RingDropOldest() {
@@ -117,14 +137,15 @@ void BaktraqRecorder::RingDropOldest() {
     }
 }
 
-void BaktraqRecorder::RingAppend(const uint8_t* data, size_t len) {
+void BaktraqRecorder::RingAppend(const uint8_t* data, size_t len, uint8_t mark) {
     while (used_ + len + 2 > capacity_ && used_ > 0) {
         if (used_ == unsent_) {
             dropped_++;   // nothing already sent is left to give up: the oldest unsent audio goes
         }
         RingDropOldest();
     }
-    uint8_t header[2] = {static_cast<uint8_t>(len & 0xff), static_cast<uint8_t>(len >> 8)};
+    size_t value = len > 0 || mark == 0 ? len : kRingMark + mark;
+    uint8_t header[2] = {static_cast<uint8_t>(value & 0xff), static_cast<uint8_t>(value >> 8)};
     RingWrite(header, 2);
     if (len > 0) {
         RingWrite(data, len);
@@ -145,12 +166,92 @@ void BaktraqRecorder::RingRewind() {
     send_number_ = head_number_;
 }
 
+// ---------------------------------------------------------------- the last half minute, for playing back
+
+void BaktraqRecorder::ReplayAdd(const uint8_t* data, size_t len) {
+    if (replay_ == nullptr || len == 0 || len > 4000) {
+        return;
+    }
+    auto at = [this](size_t pos) -> uint8_t& { return replay_[pos % kReplayBytes]; };
+    int most = kReplayMs / std::max(frame_ms_, 1);
+    while (replay_count_ > 0 && (replay_used_ + len + 2 > kReplayBytes || replay_count_ >= most)) {
+        size_t oldest = at(replay_head_) | (at(replay_head_ + 1) << 8);
+        replay_head_ = (replay_head_ + 2 + oldest) % kReplayBytes;
+        replay_used_ -= 2 + oldest;
+        replay_count_--;
+    }
+    size_t tail = replay_head_ + replay_used_;
+    at(tail) = len & 0xff;
+    at(tail + 1) = len >> 8;
+    for (size_t i = 0; i < len; i++) {
+        at(tail + 2 + i) = data[i];
+    }
+    replay_used_ += 2 + len;
+    replay_count_++;
+}
+
+void BaktraqRecorder::StopReplay() { replay_stop_ = true; }
+
+bool BaktraqRecorder::Replay() {
+    if (active_ || replaying_) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (replay_ == nullptr || replay_count_ == 0) {
+            return false;
+        }
+    }
+    replay_stop_ = false;
+    replaying_ = true;
+    xTaskCreate([](void* arg) {
+        auto* self = static_cast<BaktraqRecorder*>(arg);
+        auto& audio = Application::GetInstance().GetAudioService();
+        size_t pos, left;
+        int count, frame_ms;
+        {
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            pos = self->replay_head_;
+            left = self->replay_used_;
+            count = self->replay_count_;
+            frame_ms = self->frame_ms_;
+        }
+        ESP_LOGI(TAG, "Playing back %d packets", count);
+        int played = 0;
+        while (left > 0 && !self->replay_stop_ && !self->active_) {
+            auto packet = std::make_unique<AudioStreamPacket>();
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                size_t len = self->replay_[pos % kReplayBytes] | (self->replay_[(pos + 1) % kReplayBytes] << 8);
+                if (len == 0 || len + 2 > left) {
+                    break;
+                }
+                packet->payload.resize(len);
+                for (size_t i = 0; i < len; i++) {
+                    packet->payload[i] = self->replay_[(pos + 2 + i) % kReplayBytes];
+                }
+                pos += 2 + len;
+                left -= 2 + len;
+            }
+            packet->sample_rate = 16000;
+            packet->frame_duration = frame_ms;
+            audio.PushPacketToDecodeQueue(std::move(packet), true);   // waits while the player is busy
+            played++;
+        }
+        ESP_LOGI(TAG, "Played back %d packets", played);
+        self->replaying_ = false;
+        vTaskDelete(NULL);
+    }, "baktraq_play", 4096, this, 2, nullptr);
+    return true;
+}
+
 // ---------------------------------------------------------------- called by the application
 
-bool BaktraqRecorder::Start() {
+bool BaktraqRecorder::Start(bool loop) {
     if (active_) {
         return true;
     }
+    replay_stop_ = true;
     if (!HasReceiver() && !BaktraqStore::GetInstance().Ready()) {
         return false;
     }
@@ -173,7 +274,14 @@ bool BaktraqRecorder::Start() {
         head_number_ = send_number_ = 0;
         lost_unsent_ = dropped_ = 0;
         id_ = id;
+        replay_head_ = replay_used_ = 0;
+        replay_count_ = 0;
+        stretches_.clear();
+        stretch_from_ = 0;
     }
+    loop_ = loop;
+    inside_ = false;
+    back_to_live_ = false;
     packets_ = 0;
     stopping_ = false;
     connected_ = false;
@@ -183,7 +291,7 @@ bool BaktraqRecorder::Start() {
     if (task_ != nullptr) {
         xTaskNotifyGive(task_);
     }
-    ESP_LOGI(TAG, "Recording %s started", id_.c_str());
+    ESP_LOGI(TAG, "%s %s started", loop ? "Loop" : "Recording", id_.c_str());
     return true;
 }
 
@@ -196,15 +304,53 @@ void BaktraqRecorder::Stop() {
     }
 }
 
-void BaktraqRecorder::Mark() {
+// A stretch of this loop was begun on the gadget. Remembers the newest few, for "keep".
+void BaktraqRecorder::NewStretch(uint32_t serial) {
+    if (!loop_ || serial == 0) {
+        return;
+    }
+    stretches_.push_back(serial);
+    if (stretches_.size() > kStretchesKept) {
+        stretches_.erase(stretches_.begin());
+    }
+    if (inside_) {
+        BaktraqStore::GetInstance().Keep(serial);   // a recording inside the loop is running: all of it stays
+    }
+}
+
+// Writes a mark to the stretch being stored. In a loop a mark also says which stretches may no longer make
+// room for newer audio: the one it is in, and as many before it as "keep" reaches back.
+void BaktraqRecorder::StoreMark(uint8_t kind) {
+    auto& store = BaktraqStore::GetInstance();
+    store.AppendMark(kind);
+    if (!loop_) {
+        return;
+    }
+    if (kind == BaktraqStore::kMarkPlain || kind == BaktraqStore::kMarkBegin) {
+        size_t reach = static_cast<size_t>(keep_minutes_ * 60 * 1000 / std::max(frame_ms_, 1) / kStretchPackets) + 2;
+        for (size_t i = 0; i < stretches_.size() && i < reach; i++) {
+            store.Keep(stretches_[stretches_.size() - 1 - i]);
+        }
+    } else {
+        store.Keep(store.WritingSerial());
+    }
+}
+
+void BaktraqRecorder::Mark(uint8_t kind) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!active_ || stopping_) {
         return;
     }
+    if (loop_ && kind == BaktraqStore::kMarkBegin) {
+        inside_ = true;
+    }
     if (storing_) {
-        BaktraqStore::GetInstance().AppendMark();
+        StoreMark(kind);
     } else if (ring_ != nullptr) {
-        RingAppend(nullptr, 0);
+        RingAppend(nullptr, 0, kind);
+    }
+    if (loop_ && kind == BaktraqStore::kMarkEnd) {
+        inside_ = false;
     }
 }
 
@@ -224,7 +370,12 @@ void BaktraqRecorder::Push(std::unique_ptr<AudioStreamPacket> packet) {
         if (storage_full_) {
             return;
         }
-        if (!BaktraqStore::GetInstance().AppendPacket(packet->payload.data(), len)) {
+        auto& store = BaktraqStore::GetInstance();
+        bool ok = store.AppendPacket(packet->payload.data(), len);
+        for (int tries = 0; !ok && loop_ && tries < 4 && store.MakeRoomForLoop(kLoopReserve); tries++) {
+            ok = store.AppendPacket(packet->payload.data(), len);   // the loop's oldest audio made room
+        }
+        if (!ok) {
             storage_full_ = true;
             return;
         }
@@ -234,16 +385,23 @@ void BaktraqRecorder::Push(std::unique_ptr<AudioStreamPacket> packet) {
         }
         RingAppend(packet->payload.data(), len);
     }
+    ReplayAdd(packet->payload.data(), len);
     packets_++;
 }
 
 // ---------------------------------------------------------------- the connection
 
-std::string BaktraqRecorder::Hello(const std::string& id, uint32_t from, int frame_ms, int ended_ago) const {
+std::string BaktraqRecorder::Hello(const std::string& id, uint32_t from, int frame_ms, int ended_ago, bool loop, bool more) const {
     std::string hello = "{\"type\":\"start\",\"id\":\"" + id + "\",\"sample_rate\":16000,\"frame_ms\":" + std::to_string(frame_ms) +
                         ",\"from\":" + std::to_string(from);
     if (ended_ago >= 0) {
         hello += ",\"ended_ago\":" + std::to_string(ended_ago);
+    }
+    if (loop) {
+        hello += ",\"loop\":true";
+    }
+    if (more) {
+        hello += ",\"more\":true";   // a stretch of a loop that goes on after it: its "stop" ends the stretch only
     }
     return hello + "}";
 }
@@ -298,6 +456,28 @@ bool BaktraqRecorder::Open(const std::string& url, const std::string& hello) {
             }
             if (strcmp(type->valuestring, "recording") == 0) {
                 answered_ = true;
+                receiver_at_ = Now();
+                // The receiver may send settings along. Names this firmware does not know are ignored.
+                cJSON* settings = cJSON_GetObjectItem(root, "settings");
+                cJSON* sounds = cJSON_GetObjectItem(settings, "sounds");
+                cJSON* keep = cJSON_GetObjectItem(settings, "keep_minutes");
+                if (cJSON_IsString(sounds)) {
+                    int level = strcmp(sounds->valuestring, "off") == 0 ? 0 : strcmp(sounds->valuestring, "high") == 0 ? 2
+                              : strcmp(sounds->valuestring, "low") == 0 ? 1 : -1;
+                    if (level >= 0) {
+                        Application::GetInstance().Schedule([level]() { Application::GetInstance().BaktraqSetSounds(level); });
+                    }
+                }
+                if (cJSON_IsNumber(keep) && keep->valueint >= 1 && keep->valueint <= 60 && keep->valueint != keep_minutes_) {
+                    keep_minutes_ = keep->valueint;
+                    int minutes = keep->valueint;
+                    Application::GetInstance().Schedule([minutes]() {
+                        Settings settings("wifi", true);
+                        settings.SetInt("keep_min", minutes);
+                    });
+                }
+            } else {
+                receiver_at_ = Now();
             }
         }
         cJSON_Delete(root);
@@ -309,6 +489,11 @@ bool BaktraqRecorder::Open(const std::string& url, const std::string& hello) {
     }
     answered_ = false;
     confirms_ = false;        // learnt again from this receiver's answer
+    if (hello.empty()) {      // only asked whether it is there
+        receiver_at_ = Now();
+        Disconnect();
+        return true;
+    }
     if (!websocket_->Send(hello)) {
         Disconnect();
         return false;
@@ -375,33 +560,122 @@ bool BaktraqRecorder::MoveToStorage() {
         RingRewind();   // what was sent but never confirmed may not have arrived: keep it too
         from = head_number_;
     }
-    if (!store.Create(id_, from, frame_ms_)) {
+    if (loop_) {
+        while (store.CleanSectors() < static_cast<size_t>(kLoopReserve) && store.MakeRoomForLoop(kLoopReserve)) {
+        }
+    }
+    if (!store.Create(id_, from, frame_ms_, loop_)) {
         return false;
     }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stretch_from_ = from;
+        NewStretch(store.WritingSerial());
+    }
+    next_look_ = Now() + kLoopLookEvery;
+    look_every_ = kLoopLookEvery;
     std::vector<uint8_t> entry;
     while (true) {
         bool mark = false;
+        uint8_t kind = 0;
+        bool ok = true;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (used_ == 0) {
                 storing_ = true;   // from here Push() writes straight to storage
                 break;
             }
+            uint16_t header = RingEntryHeader(head_);
             size_t len = RingEntryLength(head_);
             entry.resize(len);
             if (len > 0) {
                 RingRead(head_ + 2, entry.data(), len);
             }
             mark = len == 0;
+            kind = header >= kRingMark ? header - kRingMark : 0;
             RingDropOldest();
+            if (mark) {
+                StoreMark(kind);
+            }
         }
-        bool ok = mark ? store.AppendMark() : store.AppendPacket(entry.data(), entry.size());
+        if (!mark) {
+            ok = store.AppendPacket(entry.data(), entry.size());
+        }
+        for (int tries = 0; !ok && loop_ && tries < 4 && store.MakeRoomForLoop(kLoopReserve); tries++) {
+            ok = store.AppendPacket(entry.data(), entry.size());
+        }
         if (!ok) {
             storage_full_ = true;
         }
     }
     ESP_LOGI(TAG, "Recording %s moved to the gadget's storage from packet %u", id_.c_str(), static_cast<unsigned>(from));
     return true;
+}
+
+namespace {
+std::string MarkMessage(uint8_t kind) {
+    switch (kind) {
+        case BaktraqStore::kMarkBegin: return "{\"type\":\"mark\",\"kind\":\"begin\"}";
+        case BaktraqStore::kMarkEnd: return "{\"type\":\"mark\",\"kind\":\"end\"}";
+        case BaktraqStore::kMarkBookmark: return "{\"type\":\"mark\",\"kind\":\"bookmark\"}";
+        default: return "{\"type\":\"mark\"}";
+    }
+}
+}  // namespace
+
+// A loop is being kept on the gadget. Three jobs, each time round: keep room ahead of the microphone by giving
+// up the oldest audio, begin a new stretch every few minutes, and look for the receiver now and then. When the
+// receiver is there, everything kept goes to it, and the loop carries on live.
+void BaktraqRecorder::LoopOnGadget(int64_t now) {
+    auto& store = BaktraqStore::GetInstance();
+    if (store.CleanSectors() < static_cast<size_t>(kLoopReserve) && !store.MakeRoomForLoop(kLoopReserve) &&
+        store.CleanSectors() == 0) {
+        storage_full_ = true;   // everything on the gadget is to be kept: there is no room left to loop in
+        return;
+    }
+    auto new_stretch = [&]() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        store.Close();
+        stretch_from_ = packets_;
+        if (!store.Create(id_, stretch_from_, frame_ms_, true)) {
+            storage_full_ = true;
+            return false;
+        }
+        NewStretch(store.WritingSerial());
+        return true;
+    };
+    if (packets_ - stretch_from_ >= static_cast<uint32_t>(kStretchPackets) && !new_stretch()) {
+        return;
+    }
+    if (now < next_look_ || !HasReceiver() || !BaktraqNetworkUp()) {
+        return;
+    }
+    next_look_ = Now() + look_every_;
+    look_every_ = std::min(look_every_ * 2, kLoopLookSlowest);
+    if (store.Waiting() == 0) {
+        if (packets_ - stretch_from_ < 100 || !new_stretch()) {   // nothing finished to offer yet
+            return;
+        }
+    }
+    if (!SendStored(true) || stopping_) {
+        return;   // not there, or not all of it went: try again later
+    }
+    // It took everything that was finished. Now the stretch being written: close it, send it too, and let
+    // what the microphone hears meanwhile wait in memory.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        store.Close();
+        head_ = send_ = tail_ = used_ = unsent_ = 0;
+        head_number_ = send_number_ = packets_;
+        storing_ = false;
+    }
+    if (!SendStored(true)) {
+        // It went away again. Older audio must reach it before newer audio does, so back to keeping.
+        MoveToStorage();
+        return;
+    }
+    back_to_live_ = true;
+    ESP_LOGI(TAG, "Loop: the receiver is back, going on live from packet %u", static_cast<unsigned>(head_number_));
 }
 
 BaktraqRecorder::Outcome BaktraqRecorder::RunRecording() {
@@ -440,7 +714,22 @@ BaktraqRecorder::Outcome BaktraqRecorder::RunRecording() {
                 store.Close();
                 return Outcome::kKept;
             }
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
+            if (loop_ && !storage_full_) {
+                LoopOnGadget(now);
+                if (back_to_live_) {
+                    // The receiver is back and has what was kept. From here the loop goes out live again.
+                    back_to_live_ = false;
+                    confirms_ = false;
+                    count_confirmations_ = true;
+                    saved_ = false;
+                    stop_sent = false;
+                    ever_connected = true;
+                    offline_since = Now();
+                    next_connect = 0;
+                    continue;
+                }
+            }
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(loop_ ? 100 : 200));
             continue;
         }
 
@@ -480,7 +769,7 @@ BaktraqRecorder::Outcome BaktraqRecorder::RunRecording() {
                     RingRewind();
                     from = head_number_;
                 }
-                if (Connect(Hello(id_, from, frame_ms_, -1))) {
+                if (Connect(Hello(id_, from, frame_ms_, -1, loop_))) {
                     ever_connected = true;
                 } else {
                     next_connect = Now() + kRetry;
@@ -507,23 +796,26 @@ BaktraqRecorder::Outcome BaktraqRecorder::RunRecording() {
         offline_since = now;
 
         bool mark = false;
+        uint8_t kind = 0;
         bool have = false;
         uint32_t lost = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (unsent_ > 0) {
+                uint16_t header = RingEntryHeader(send_);
                 size_t len = RingEntryLength(send_);
                 payload.resize(len);
                 if (len > 0) {
                     RingRead(send_ + 2, payload.data(), len);
                 }
                 mark = len == 0;
+                kind = header >= kRingMark ? header - kRingMark : 0;
                 have = true;
                 lost = lost_unsent_;
             }
         }
         if (have) {
-            bool sent = mark ? websocket_->Send(std::string("{\"type\":\"mark\"}")) : websocket_->Send(payload.data(), payload.size(), true);
+            bool sent = mark ? websocket_->Send(MarkMessage(kind)) : websocket_->Send(payload.data(), payload.size(), true);
             if (!sent) {
                 connected_ = false;   // it stays in the ring and goes out after the reconnect
                 offline_since = Now();
@@ -561,7 +853,7 @@ BaktraqRecorder::Outcome BaktraqRecorder::RunRecording() {
 
 // ---------------------------------------------------------------- what was kept on the gadget
 
-bool BaktraqRecorder::SendStored() {
+bool BaktraqRecorder::SendStored(bool during_loop) {
     auto& store = BaktraqStore::GetInstance();
     auto list = store.List();
     if (list.empty()) {
@@ -569,38 +861,51 @@ bool BaktraqRecorder::SendStored() {
     }
     int sent_count = 0;
     std::vector<uint8_t> packet;
-    for (const auto& info : list) {
-        if (active_) {
-            break;   // a new recording comes first
+    // A new recording comes first. A loop that is itself waiting on the gadget sends in between, until it is stopped.
+    auto give_way = [&]() { return during_loop ? stopping_.load() : active_.load(); };
+    for (size_t n = 0; n < list.size(); n++) {
+        const auto& info = list[n];
+        if (give_way()) {
+            break;
+        }
+        bool more = info.loop && during_loop && info.id == id_;
+        for (size_t later = n + 1; later < list.size() && info.loop && !more; later++) {
+            more = list[later].id == info.id;
         }
         saved_ = false;
         count_confirmations_ = false;   // these numbers belong to a kept recording, not to one being made
-        if (!Connect(Hello(info.id, info.from, info.frame_ms, info.ended && info.age_known ? static_cast<int>(info.ended_ago) : -1))) {
+        if (!Connect(Hello(info.id, info.from, info.frame_ms, info.ended && info.age_known ? static_cast<int>(info.ended_ago) : -1,
+                           info.loop, more))) {
             break;
         }
         syncing_ = true;
+        store.Hold(info.serial);
         auto reader = store.Open(info.serial);
         bool ok = true;
         int count = 0;
-        while (ok && !active_) {
+        while (ok && !give_way()) {
             auto kind = reader->Next(packet);
             if (kind == BaktraqStore::Record::kEnd) {
                 break;
             }
-            ok = kind == BaktraqStore::Record::kMark ? websocket_->Send(std::string("{\"type\":\"mark\"}"))
+            ok = kind == BaktraqStore::Record::kMark ? websocket_->Send(MarkMessage(info.loop ? reader->mark() : 0))
                                                      : websocket_->Send(packet.data(), packet.size(), true);
             if (++count % 50 == 0) {
                 vTaskDelay(1);   // let the rest of the gadget breathe
+                if (during_loop && storing_) {
+                    store.MakeRoomForLoop(kLoopReserve);   // the loop goes on being written meanwhile
+                }
             }
         }
-        if (ok && !active_) {
+        if (ok && !give_way()) {
             ok = websocket_->Send(std::string("{\"type\":\"stop\"}"));
             int64_t until = Now() + kSavedWait;
-            while (ok && !saved_ && connected_ && !active_ && Now() < until) {
+            while (ok && !saved_ && connected_ && !give_way() && Now() < until) {
                 vTaskDelay(pdMS_TO_TICKS(50));
             }
         }
-        bool done = ok && saved_ && !active_;
+        bool done = ok && saved_ && !give_way();
+        store.Hold(0);
         Disconnect();
         if (!done) {
             break;   // sent again from its beginning next time; the receiver skips what it holds
@@ -610,7 +915,9 @@ bool BaktraqRecorder::SendStored() {
         ESP_LOGI(TAG, "Stored recording %s sent (%d packets)", info.id.c_str(), count);
     }
     Disconnect();
-    if (sent_count > 0) {
+    if (during_loop) {
+        syncing_ = false;
+    } else if (sent_count > 0) {
         Application::GetInstance().Schedule([sent_count]() { Application::GetInstance().OnStoredRecordingsSent(sent_count); });
     }
     return store.Waiting() == 0;
@@ -641,11 +948,20 @@ void BaktraqRecorder::Task() {
             stopping_ = false;
             active_ = false;
             bool full = storage_full_;
-            Application::GetInstance().Schedule([outcome, seconds, full]() {
+            bool loop = loop_;
+            loop_ = false;
+            inside_ = false;
+            Application::GetInstance().Schedule([outcome, seconds, full, loop]() {
                 char text[48];
-                const char* what = outcome == Outcome::kSaved ? "Saved" : outcome == Outcome::kKept ? (full ? "Storage full. Kept" : "Kept on gadget")
-                                 : outcome == Outcome::kUnconfirmed ? "Sent, not confirmed" : "Could not be saved";
-                snprintf(text, sizeof(text), "%s %d:%02d", what, seconds / 60, seconds % 60);
+                if (loop) {
+                    snprintf(text, sizeof(text), "%s", outcome == Outcome::kSaved ? "Loop off" : outcome == Outcome::kKept
+                             ? (full ? "Storage full. Loop off" : "Loop off. Rest is on gadget") : outcome == Outcome::kUnconfirmed
+                             ? "Loop off, not confirmed" : "Loop could not be saved");
+                } else {
+                    const char* what = outcome == Outcome::kSaved ? "Saved" : outcome == Outcome::kKept ? (full ? "Storage full. Kept" : "Kept on gadget")
+                                     : outcome == Outcome::kUnconfirmed ? "Sent, not confirmed" : "Could not be saved";
+                    snprintf(text, sizeof(text), "%s %d:%02d", what, seconds / 60, seconds % 60);
+                }
                 Application::GetInstance().OnRecordingFinished(text, outcome == Outcome::kSaved || outcome == Outcome::kKept);
             });
             next_send = Now() + 2 * kSecond;
@@ -655,6 +971,7 @@ void BaktraqRecorder::Task() {
         if (store.Ready()) {
             bool more_to_erase = store.Tidy(1);
             bool soon = send_soon_.exchange(false);
+            bool look = look_.exchange(false);
             if (soon) {
                 send_every = kSendStoredEvery;
             }
@@ -663,6 +980,14 @@ void BaktraqRecorder::Task() {
                 syncing_ = false;
                 next_send = Now() + (all ? 2 * kSecond : send_every);
                 send_every = all ? kSendStoredEvery : std::min(send_every * 2, kSendStoredSlowest);
+            } else if (look && store.Waiting() == 0 && HasReceiver() && BaktraqNetworkUp()) {
+                // Nothing to send, but somebody asked: is the receiver there? The status shows the answer.
+                bool there = Connect("");
+                Disconnect();
+                if (!there) {
+                    receiver_at_ = 0;
+                }
+                Application::GetInstance().Schedule([]() { Application::GetInstance().BaktraqStatus(false); });
             } else if (Now() >= next_send) {
                 next_send = Now() + kSendStoredEvery;
             }

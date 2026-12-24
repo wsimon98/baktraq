@@ -444,8 +444,9 @@ def cmd_flash(a):
         chip, size = require_gadget(port, flash_size)
         print("Gadget:  %s, %s flash." % (chip, size))
         if not a.full and not a.skip_layout_check and not layout_matches(port, bundle):
-            raise Problem("This gadget does not have baktraq's layout yet, so an update alone would not start.\n"
-                          "Run again with --full for a first install. Nothing was written.")
+            raise Problem("This gadget does not have this firmware's layout (a first install, or an update that changes\n"
+                          "the layout), so an update alone would not start. Run again with --full: saved Wi-Fi and\n"
+                          "settings are kept. Nothing was written.")
         if not a.yes:
             print("\nThis replaces the firmware on the gadget. Keep it plugged in until it finishes.")
             if input("Type yes to go ahead: ").strip().lower() != "yes":

@@ -74,6 +74,30 @@ The phone's address on a home network can change. So the gadget may be told to f
 
 `auto` is for the phone app on a network you trust. Anyone on the same network could announce the same service name; they would receive the gadget's key and then its audio. For a server, set its address.
 
+## Loop: recording that never ends
+
+> **State:** built into the firmware (0.3), the phone app and the server, and tried with one real gadget against both on 24 December 2026. The server only stores a loop; making recordings out of it is the phone app's job so far.
+
+In loop mode the gadget records without a planned end, so that what was just said can still be kept afterwards. To the receiver a loop is one recording with a few extras.
+
+- `start` gains `"loop": true`. Everything else is as in version 2: packet numbers, `have`, `saved`.
+- **Pieces.** The receiver cuts a loop into finished pieces of about 5 minutes by itself, on the same connection, and keeps them only as long as its loop window says (the app: 4 hours unless you change it). The answer to a later `start` counts all pieces, as always.
+- **Gaps are normal.** Away from the receiver the gadget keeps only its newest audio. What it had to overwrite never arrives; the next `from` is then higher than what the receiver holds.
+- **Keep.** `{"type":"mark"}` in a loop means "keep what led up to this". The receiver decides how much (the app: the last 5 minutes) and turns it into an ordinary recording.
+- **A recording inside the loop.** `{"type":"mark","kind":"begin"}` and later `{"type":"mark","kind":"end"}`: keep from a little before `begin` (the app: the same minutes as for a keep) until `end`, as one ordinary recording. If `end` never comes, it ends where the loop's audio ends.
+- **A bookmark inside such a recording:** `{"type":"mark","kind":"bookmark"}`. A receiver that has no use for it ignores it (the app does today).
+- `stop` ends the loop. A new loop gets a new `id`.
+- **Audio kept on the gadget** arrives later like any stored recording: `start` with the same `id`, `loop`, `from` and `ended_ago`, one stored stretch per connection, each ending with `stop` and `saved`. Such a `start` carries `"more": true` when the loop goes on after this stretch (it is still running, or later stretches follow): its `stop` then ends the stretch only, not the loop. The gadget always sends older audio before newer, so packet numbers never go backwards.
+
+### Settings from the receiver
+
+The answer to `start` may carry `"settings"`, an object the gadget stores and uses from then on. Unknown names are ignored.
+
+| Name | Values | Meaning |
+|---|---|---|
+| `sounds` | `"off"`, `"low"`, `"high"` | whether the gadget chimes, and how loud it is |
+| `keep_minutes` | 1 to 60 | how far back the receiver's "keep" reaches. The gadget shows it ("Kept the last 5 min") and, while it is on its own, protects that much from being overwritten |
+
 ## Limits a receiver should keep
 
 - At most a few live recordings per gadget (the server and the app allow 4).

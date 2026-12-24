@@ -7,6 +7,7 @@
 #include <esp_log.h>
 #include <esp_random.h>
 #include <esp_rtc_time.h>
+#include <esp_timer.h>
 
 #define TAG "BaktraqStore"
 
@@ -18,6 +19,12 @@ constexpr uint16_t kEndOfData = 0xFFFF;          // erased flash: nothing writte
 constexpr uint16_t kNote = 0x8000;               // set on a record that is not audio
 constexpr size_t kMaxPacket = 4000;
 constexpr size_t kIdLength = 32;
+// The first note of a stored recording: 'I', the id, the first packet's number, the frame length, and two
+// bytes for loops. The last one is written as 0xFF and cleared later, which flash allows without erasing.
+constexpr size_t kInfoNote = 1 + kIdLength + 4 + 2;
+constexpr size_t kInfoNoteLoop = kInfoNote + 2;
+constexpr size_t kInfoLoopAt = kInfoNote;        // 1 = a stretch of a loop
+constexpr size_t kInfoKeepAt = kInfoNote + 1;    // 0xFF = may make room, 0x00 = keep
 
 struct SectorHeader {
     uint32_t magic;
@@ -158,7 +165,7 @@ bool BaktraqStore::Append(uint16_t header, const uint8_t* body, size_t len) {
     return len == 0 || esp_partition_write(partition_, at + 2, body, len) == ESP_OK;
 }
 
-bool BaktraqStore::Create(const std::string& id, uint32_t from, int frame_ms) {
+bool BaktraqStore::Create(const std::string& id, uint32_t from, int frame_ms, bool loop) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!ready_ || writing_ || id.empty() || id.size() > kIdLength) {
         return false;
@@ -170,12 +177,14 @@ bool BaktraqStore::Create(const std::string& id, uint32_t from, int frame_ms) {
     next_serial_++;
     writing_ = true;
     write_serial_ = serial;
-    uint8_t note[1 + kIdLength + 4 + 2] = {0};
+    uint8_t note[kInfoNoteLoop] = {0};
     note[0] = 'I';
     memcpy(note + 1, id.data(), id.size());
     Put32(note + 1 + kIdLength, from);
     note[1 + kIdLength + 4] = frame_ms & 0xFF;
     note[1 + kIdLength + 5] = (frame_ms >> 8) & 0xFF;
+    note[kInfoLoopAt] = loop ? 1 : 0;
+    note[kInfoKeepAt] = 0xFF;
     if (!Append(kNote | sizeof(note), note, sizeof(note))) {
         writing_ = false;
         return false;
@@ -191,9 +200,9 @@ bool BaktraqStore::AppendPacket(const uint8_t* data, size_t len) {
     return Append(static_cast<uint16_t>(len), data, len);
 }
 
-bool BaktraqStore::AppendMark() {
+bool BaktraqStore::AppendMark(uint8_t kind) {
     std::lock_guard<std::mutex> lock(mutex_);
-    uint8_t note[1] = {'M'};
+    uint8_t note[2] = {'M', kind};
     return Append(kNote | sizeof(note), note, sizeof(note));
 }
 
@@ -257,6 +266,7 @@ BaktraqStore::Record BaktraqStore::Reader::Next(std::vector<uint8_t>& packet) {
         offset_ += 2 + len;
         if (header & kNote) {
             if (len >= 1 && body[0] == 'M') {
+                mark_ = len >= 2 ? body[1] : 0;
                 return Record::kMark;
             }
             continue;   // the other notes are not for the receiver
@@ -279,11 +289,14 @@ bool BaktraqStore::ReadInfo(uint32_t serial, Info& info) {
     if (esp_partition_read(partition_, sectors.front() * kSector, buffer.data(), kSector) != ESP_OK) {
         return false;
     }
-    const size_t note = 1 + kIdLength + 4 + 2;
     uint16_t header = buffer[kHeader] | (buffer[kHeader + 1] << 8);
     const uint8_t* body = buffer.data() + kHeader + 2;
-    if (header != (kNote | note) || body[0] != 'I') {
+    if ((header != (kNote | kInfoNote) && header != (kNote | kInfoNoteLoop)) || body[0] != 'I') {
         return false;
+    }
+    if (header == (kNote | kInfoNoteLoop)) {
+        info.loop = body[kInfoLoopAt] == 1;
+        info.keep = body[kInfoKeepAt] != 0xFF;
     }
     info.serial = serial;
     info.id.assign(reinterpret_cast<const char*>(body + 1), strnlen(reinterpret_cast<const char*>(body + 1), kIdLength));
@@ -394,6 +407,90 @@ void BaktraqStore::DeleteAll() {
     for (uint32_t serial : serials) {
         Delete(serial);
     }
+}
+
+void BaktraqStore::Keep(uint32_t serial) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!ready_ || serial == 0) {
+        return;
+    }
+    for (size_t i = 0; i < slots_.size(); i++) {
+        if (slots_[i].state == kUsed && slots_[i].serial == serial && slots_[i].seq == 0) {
+            const uint8_t keep = 0x00;
+            esp_partition_write(partition_, i * kSector + kHeader + 2 + kInfoKeepAt, &keep, 1);
+            return;
+        }
+    }
+}
+
+size_t BaktraqStore::CleanSectors() {
+    if (!ready_) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t clean = 0;
+    for (const auto& slot : slots_) {
+        clean += slot.state == kClean;
+    }
+    return clean;
+}
+
+bool BaktraqStore::EraseOneLocked() {
+    for (size_t i = 0; i < slots_.size(); i++) {
+        if (slots_[i].state != kDirty) {
+            continue;
+        }
+        int64_t before = esp_timer_get_time();
+        if (esp_partition_erase_range(partition_, i * kSector, kSector) == ESP_OK) {
+            slots_[i].state = kClean;
+        }
+        longest_erase_ms_ = std::max(longest_erase_ms_, static_cast<int>((esp_timer_get_time() - before) / 1000));
+        return true;
+    }
+    return false;
+}
+
+// Called again and again while a loop is being kept on the gadget. Each call does at most one erase, so the
+// microphone is never kept waiting for long.
+bool BaktraqStore::MakeRoomForLoop(int reserve) {
+    uint32_t oldest = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!ready_) {
+            return false;
+        }
+        size_t clean = 0;
+        for (const auto& slot : slots_) {
+            clean += slot.state == kClean;
+        }
+        if (clean >= static_cast<size_t>(reserve)) {
+            return true;
+        }
+        if (EraseOneLocked()) {
+            return true;
+        }
+        // Nothing left to erase: the oldest loop stretch that nobody asked to keep goes.
+        std::vector<uint32_t> serials;
+        for (const auto& slot : slots_) {
+            if (slot.state == kUsed && slot.seq == 0 && !(writing_ && slot.serial == write_serial_)) {
+                serials.push_back(slot.serial);
+            }
+        }
+        std::sort(serials.begin(), serials.end());
+        for (uint32_t serial : serials) {
+            Info info;
+            if (serial != held_serial_ && ReadInfo(serial, info) && info.loop && !info.keep) {
+                oldest = serial;
+                break;
+            }
+        }
+    }
+    if (oldest == 0) {
+        return false;
+    }
+    ESP_LOGI(TAG, "Loop: the oldest stretch makes room");
+    Delete(oldest);
+    return true;
 }
 
 bool BaktraqStore::Tidy(int max_sectors) {

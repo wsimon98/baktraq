@@ -6,6 +6,7 @@
 //   Idle:       black, the baktraq icon in the middle, one quiet line under it when there is something to say.
 //   Recording:  a red frame that breathes, the icon small at the top, the running time large, and one line that
 //               says where the audio is going.
+//   Loop:       the same in amber, breathing slowly, with LOOP in the line.
 //   Hidden:     the base firmware's screens show (Wi-Fi set-up, talking to an assistant, updating).
 //
 // Every call is safe from any task and before the screen exists.
@@ -30,6 +31,8 @@ public:
     void Attach(Display* display);                        // once, after the display's own SetupUI()
     void ShowLogo(const char* line, const char* corner);  // idle look; either text may be ""
     void ShowRecording(int seconds, Where where);
+    void ShowLoop(int seconds, Where where);              // like recording, in amber, and it says LOOP
+    void SetDark(bool dark);                              // the backlight is off: nothing needs to move
     void Hide();
     void Toast(const char* text, int duration_ms);        // a short message over the bottom line
     // For bench testing: what the baktraq layer draws right now, as 16-bit pixels (RGB565), row by row.
@@ -54,6 +57,9 @@ private:
     _lv_timer_t* tick_ = nullptr;
     int phase_ms_ = 0;
     int toast_left_ms_ = 0;
+    bool loop_ = false;
+    bool dark_ = false;
+    void ShowRunning(int seconds, Where where, bool loop);
     std::string shown_time_;
 };
 

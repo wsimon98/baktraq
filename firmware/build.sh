@@ -32,6 +32,7 @@ echo "Fetching xiaozhi-esp32 at ${COMMIT:0:7} ..."
 git -C "$work" fetch -q --depth 1 origin "$COMMIT"
 git -C "$work" checkout -q -f FETCH_HEAD
 git -C "$work" clean -qfd -- main
+rm -f "$work/main/assets/lang_config.h"   # the list of sounds: made again by the build, so that new sounds are in it
 git -C "$work" apply "$here/patches/upstream.patch"
 cp -r "$here/src/." "$work/"
 rm -rf "$work/baktraq-components"

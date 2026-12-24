@@ -54,7 +54,7 @@ sudo usermod -aG dialout $USER
 | **First install** | `flash firmware.zip --full` | Bootloader, partition table, boot selector, app, assets | Kept, unless you add `--erase-settings` |
 | **Update** | `flash firmware.zip` | Boot selector, app, assets | Kept |
 
-An update first reads the gadget's layout. If the gadget has never had baktraq on it, the tool stops and tells you to use `--full`.
+An update first reads the gadget's layout. If the gadget has never had baktraq on it, or the new firmware uses another layout than the one on the gadget (0.3 does: it makes more room for kept audio), the tool stops and tells you to use `--full`. Settings are kept either way.
 
 ## Wi-Fi and receiver settings over USB
 
@@ -100,7 +100,8 @@ If any check fails, nothing is written.
 | `0x9000` | Settings (written only with `--setup` or `setup`; erased only with `--erase-settings`) | 16 KB |
 | `0xd000` | Boot selector | 8 KB |
 | `0x20000` | App | 4 MB |
-| `0x800000` | Assets (sounds, fonts, speech models) | 8 MB |
+| `0x410000` | Assets (sounds, fonts) | 1 MB |
+| `0x510000` | Audio kept on the gadget. Never written by this tool | 11 MB |
 
 Flash settings: mode `dio`, 80 MHz, 16 MB.
 

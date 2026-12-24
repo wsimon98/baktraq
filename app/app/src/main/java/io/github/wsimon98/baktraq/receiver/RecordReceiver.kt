@@ -29,7 +29,11 @@ class Finished(
     fun cleanUp() { file.delete(); note.delete() }
 }
 
-data class LiveRecording(val seconds: Int, val bookmarks: Int, val madeEarlier: Boolean)
+data class LiveRecording(val seconds: Int, val bookmarks: Int, val madeEarlier: Boolean, val loop: Boolean = false, val id: String = "", val pieceMs: Long = 0)
+
+data class LoopMark(val positionMs: Long, val kind: String)
+data class LoopPiece(val id: String, val file: File, val firstPacket: Long, val durationMs: Long,
+    val startedAtMs: Long, val marks: List<LoopMark>)
 
 /** Receives Opus packets over /record/ and writes each piece to an Ogg Opus file. */
 class RecordReceiver(
@@ -39,18 +43,29 @@ class RecordReceiver(
     private val listener: Listener,
     private val idleFinishMs: Long = 10 * 60_000L,
     private val bind: InetAddress? = null,
+    private val loopPieceMs: Long = LOOP_PIECE_MS,
+    private val sounds: () -> String? = { null },
+    private val keepMinutes: () -> Int? = { null },
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     interface Listener {
         fun onLive(recordings: List<LiveRecording>, hasOpenSession: Boolean) {}
         fun onFinished(rec: Finished) {}
+        fun onCaptionPacket(id: String, data: ByteArray) {}
+        fun onLoopPiece(piece: LoopPiece) {}
+        fun onLoopMark(id: String, timeMs: Long, kind: String) {}
+        fun onLoopEnd(id: String, endMs: Long) {}
         fun onDropped(id: String, seconds: Int) {}
     }
 
     private class Session(
-        val id: String, val file: File, val note: File, val arrived: Long, val rate: Int,
-        val past: HeldPackets.Entry, var numbered: Boolean, var endedAgoMs: Long?,
+        val id: String, var file: File, var note: File, var arrived: Long, val rate: Int,
+        val loop: Boolean, var past: HeldPackets.Entry, var numbered: Boolean, var endedAgoMs: Long?,
     ) {
+        val kinds = mutableListOf<String>()
+        val delayed = mutableListOf<LoopPiece>()
+        /** The gadget said this stretch is not the end of the loop: its "stop" ends the stretch only. */
+        var more = false
         val continues = id.takeIf { past.next > 0 }
         val marks = ArrayList<Long>()
         val runs = ArrayList<List<Long>>()
@@ -105,6 +120,22 @@ class RecordReceiver(
         }
     }
 
+    /** Serialize a wipe with incoming packets, keeping the packet history for reconnects. */
+    fun wipeLoop(clearStore: () -> Unit) = synchronized(lock) {
+        sessions.values.filter { it.loop }.forEach { s ->
+            if (s.packets > 0) rotate(s)
+            s.delayed.forEach {
+                it.file.delete()
+                File(dir, it.file.nameWithoutExtension + ".json").delete()
+            }
+            s.delayed.clear()
+            s.marks.clear()
+            s.kinds.clear()
+            s.arrived = now()
+        }
+        clearStore()
+    }
+
     private fun decide(req: HttpRequest): Decision {
         val path = req.path
         if (path == "/health") return if (req.method == "GET" || req.method == "HEAD") Decision.Answer(200, "{\"ok\":true}")
@@ -135,14 +166,19 @@ class RecordReceiver(
                     s.lastSeen = arrived
                     if (cursor < s.next) return
                     val mark = if (s.numbered) s.durationMs else s.seconds * 1000L
-                    if (!s.numbered || s.marks.lastOrNull() != mark) s.marks += mark
+                    if (s.loop) {
+                        val kind = msg.string("kind").takeIf { it == "begin" || it == "end" || it == "bookmark" } ?: "keep"
+                        s.marks += mark
+                        s.kinds += kind
+                        if (s.endedAgoMs == null) listener.onLoopMark(s.id, s.arrived + mark, kind)
+                    } else if (!s.numbered || s.marks.lastOrNull() != mark) s.marks += mark
                     if (s.writer != null) runCatching { saveNote(s) }
                     publishLive()
                 }
                 "stop" -> {
                     val seconds = synchronized(lock) {
                         val s = active(ws) ?: return
-                        finish(s, arrived)
+                        finish(s, arrived, ended = !s.more)
                     }
                     ws.sendText("{\"type\":\"saved\",\"seconds\":$seconds}")
                     ws.close()
@@ -167,15 +203,27 @@ class RecordReceiver(
                     lock.wait(leftMs)
                 }
                 if (!running) return@synchronized null
-                sessions[id]?.let { s -> s.finishingAt?.let { finish(s, it) } }
+                sessions[id]?.let { previous ->
+                    val changedSource = (previous.endedAgoMs == null) != (endedAgoMs == null)
+                    val newStretch = endedAgoMs != null && from != null && from > previous.next
+                    if (previous.finishingAt != null || previous.loop && (changedSource || newStretch)) {
+                        previous.socket?.abort()
+                        finish(previous, previous.lastSeen)
+                    }
+                }
                 val s = sessions[id] ?: if (sessions.size >= MAX_LIVE) return@synchronized null else {
                     val t = now()
                     val base = "${id}_${t}_${UUID.randomUUID()}"
-                    Session(id, File(dir, "$base.ogg"), File(dir, "$base.json"), t, rate, held[id],
-                        from != null || endedAgoMs != null, endedAgoMs).also { sessions[id] = it }
+                    Session(id, File(dir, "$base.ogg"), File(dir, "$base.json"), t, rate, msg.bool("loop"), held[id],
+                        msg.bool("loop") || from != null || endedAgoMs != null, endedAgoMs).also { sessions[id] = it }
                 }
                 s.socket?.abort()
+                if (s.loop && from != null && from > s.next) {
+                    if (s.packets > 0) rotate(s)
+                    s.arrived = now()
+                }
                 s.socket = ws
+                s.more = msg.bool("more")
                 s.lastSeen = now()
                 session = s
                 cursor = from ?: s.next
@@ -187,7 +235,13 @@ class RecordReceiver(
                 publishLive()
                 val seconds = if (from == null && endedAgoMs == null) s.seconds
                     else (s.past.samples + s.samples) / 48_000
-                "{\"type\":\"recording\",\"id\":\"$id\",\"seconds\":$seconds,\"packets\":${s.next}}"
+                val answer = mutableMapOf<String, Any>("type" to "recording", "id" to id,
+                    "seconds" to seconds, "packets" to s.next)
+                val settings = mutableMapOf<String, Any>()
+                sounds()?.let { settings["sounds"] = it }
+                keepMinutes()?.let { settings["keep_minutes"] = it }
+                if (settings.isNotEmpty()) answer["settings"] = settings
+                Json.write(answer)
             }
             if (reply == null) ws.close(1013) else ws.sendText(reply)
         }
@@ -235,7 +289,9 @@ class RecordReceiver(
                 s.packets++
                 cursor++
                 s.next = cursor
-                if (s.seconds != previousSeconds) publishLive()
+                if (s.endedAgoMs == null) runCatching { listener.onCaptionPacket(s.id, data) }
+                if (s.loop && s.durationMs >= loopPieceMs) rotate(s)
+                else if (s.seconds != previousSeconds) publishLive()
                 if (!tell) return -1
                 runCatching { writer.flush() }
                 return s.next
@@ -262,7 +318,8 @@ class RecordReceiver(
     private fun publishLive() {
         runCatching {
             val live = sessions.values.filter { it.socket != null && it.finishingAt == null }.map {
-                LiveRecording(it.seconds, it.marks.size, it.endedAgoMs != null)
+                LiveRecording(if (it.loop) ((it.past.samples + it.samples) / 48000).toInt() else it.seconds,
+                    it.marks.size, it.endedAgoMs != null, it.loop, if (it.loop || it.endedAgoMs == null) it.id else "", if (it.loop) it.seconds * 1000L else 0)
             }
             val hasOpenSession = sessions.isNotEmpty()
             if (lastLive != live || hadOpenSession != hasOpenSession) {
@@ -282,7 +339,30 @@ class RecordReceiver(
             }
     }
 
-    private fun finish(s: Session, endedAt: Long): Int {
+    private fun rotate(s: Session) {
+        val nextStart = s.arrived + s.durationMs
+        finish(s, s.lastSeen, rotating = true)
+        s.past = held[s.id]
+        s.arrived = nextStart
+        val base = "${s.id}_${nextStart}_${UUID.randomUUID()}"
+        s.file = File(dir, "$base.ogg")
+        s.note = File(dir, "$base.json")
+        s.writer = null
+        s.packets = 0
+        s.marks.clear()
+        s.kinds.clear()
+        s.runs.clear()
+        s.finishingAt = null
+        publishLive()
+    }
+
+    /** Ends the piece a live loop is writing now, so that what was just said can be kept at once. */
+    fun cutLoop(id: String) = synchronized(lock) {
+        sessions[id]?.takeIf { it.loop && it.endedAgoMs == null && it.packets > 0 && it.finishingAt == null }?.let { rotate(it) }
+    }
+
+    /** ended: the loop itself is over (its "stop" came), not only this piece or this connection. */
+    private fun finish(s: Session, endedAt: Long, rotating: Boolean = false, ended: Boolean = false): Int {
         val finishedAt = s.finishingAt ?: endedAt.also { s.finishingAt = it }
         s.writer?.close()
         val keep = s.packets > 0 && (s.numbered || s.seconds >= MIN_SECONDS)
@@ -297,16 +377,44 @@ class RecordReceiver(
             s.file.delete()
             s.note.delete()
         }
-        sessions.remove(s.id)
-        lock.notifyAll()
-        publishLive()
-        if (keep) listener.onFinished(Finished(s.id, s.file, s.seconds, s.marks.toList(), started, s.note, s.continues, s.durationMs))
+        if (!rotating) {
+            sessions.remove(s.id)
+            lock.notifyAll()
+            publishLive()
+        }
+        if (s.loop) {
+            if (keep) {
+                val piece = LoopPiece(s.id, s.file, s.runs.first()[1], s.durationMs, started,
+                    s.marks.zip(s.kinds, ::LoopMark))
+                if (s.endedAgoMs == null) listener.onLoopPiece(piece) else s.delayed += piece
+            }
+            if (!rotating) {
+                // The end of an uploaded stretch is only known at stop.
+                val end = started + s.durationMs
+                var at = end - s.delayed.sumOf { it.durationMs }
+                // Register all keeps before retention can expire the first uploaded piece.
+                val timed = s.delayed.map { piece ->
+                    val fixed = piece.copy(startedAtMs = at)
+                    val note = File(dir, piece.file.nameWithoutExtension + ".json")
+                    writeNote(note, checkNotNull(readNote(note)) + ("started" to at))
+                    piece.marks.forEach { listener.onLoopMark(s.id, at + it.positionMs, it.kind) }
+                    at += piece.durationMs
+                    fixed
+                }
+                if (!keep && s.endedAgoMs != null) {
+                    s.kinds.forEach { listener.onLoopMark(s.id, end, it) }
+                }
+                timed.forEach(listener::onLoopPiece)
+                if (ended) listener.onLoopEnd(s.id, end)
+            }
+        } else if (keep) listener.onFinished(Finished(s.id, s.file, s.seconds, s.marks.toList(), started, s.note, s.continues, s.durationMs))
         else if (s.packets > 0 || !s.numbered) listener.onDropped(s.id, s.seconds)
         return if (s.numbered) ((s.past.samples + s.samples) / 48_000).toInt() else s.seconds
     }
 
     private fun noteFields(s: Session, started: Long?) = mapOf(
         "id" to s.id, "started" to (started ?: s.arrived), "rate" to s.rate,
+        "loop" to s.loop, "first" to s.runs.firstOrNull()?.get(1), "kinds" to s.kinds,
         "marks_ms" to s.marks, "continues" to s.continues, "numbered" to s.numbered,
         "ended_ago_ms" to s.endedAgoMs, "time_fixed" to (started != null),
     )
@@ -315,6 +423,7 @@ class RecordReceiver(
         writeNote(s.note, noteFields(s, started) + mapOf("runs" to s.runs, "past_samples" to s.past.samples))
 
     companion object {
+        const val LOOP_PIECE_MS = 300_000L
         const val MIN_SECONDS = 2
         const val MAX_LIVE = 4
         /** Packets between two "have" messages to the gadget (1.5 seconds of audio). */
@@ -347,6 +456,14 @@ class RecordReceiver(
                         mapOf("started" to started, "time_fixed" to true))
                 }
             }
+        }
+
+        fun recoveredLoop(rec: Finished): LoopPiece? {
+            val fields = readNote(rec.note) ?: return null
+            if (!fields.bool("loop")) return null
+            val kinds = fields.list("kinds")
+            return LoopPiece(rec.id, rec.file, fields.long("first"), rec.durationMs, rec.startedAtMs,
+                rec.bookmarksMs.mapIndexed { i, ms -> LoopMark(ms, kinds.getOrNull(i) as? String ?: "keep") })
         }
 
         /** Repair a leftover file and its note. Never call this on a file a receiver is writing. */

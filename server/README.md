@@ -105,6 +105,7 @@ The gadget opens a websocket to `/record/` with the header `Authorization: Beare
 | text `{"type":"start","id":"<8 to 32 hex characters>","sample_rate":16000,"frame_ms":60}` | first message, and again after every reconnect, with the same `id` |
 | binary message | one Opus packet |
 | text `{"type":"mark"}` | bookmark this moment |
+| `"loop": true` in `start` | this is a loop, not a recording: see below |
 | text `{"type":"stop"}` | finish |
 
 | Server answers | Meaning |
@@ -112,9 +113,13 @@ The gadget opens a websocket to `/record/` with the header `Authorization: Beare
 | `{"type":"recording","id":"...","seconds":N}` | to `start`: N seconds are already held |
 | `{"type":"saved","seconds":N}` | to `stop`: the recording is closed |
 
+### Loops
+
+The gadget can record without an end (a loop). This server stores a loop in pieces of 5 minutes under `data/loop/`, keeps them for `loop_hours` (4 unless you change it in `[server]`; 0 keeps everything), and never transcribes or mails them. The marks the gadget sends in a loop (keep, begin, end, bookmark) are written into each piece's notes. Turning those into recordings is the phone app's job today; this server does not do it yet.
+
 ## What is tested
 
-`python -m unittest discover -s tests -v` runs 24 tests against a pretend gadget, a pretend phone app, a pretend speech-to-text service and a pretend mail server, all on the same computer:
+`python -m unittest discover -s tests -v` runs 25 tests against a pretend gadget, a pretend phone app, a pretend speech-to-text service and a pretend mail server, all on the same computer:
 
 - A recording with a dropped connection and a bookmark comes out as one valid Ogg Opus file of the right length, with a transcript and an email.
 - A wrong or missing key is refused. One gadget cannot take over another's recording.
@@ -124,6 +129,7 @@ The gadget opens a websocket to `/record/` with the header `Authorization: Beare
 - Audio sent twice is stored once: a whole recording sent again, an overlap after a reconnect, and a recording that arrives in pieces. What the server holds is remembered over a restart.
 - The server tells the gadget what it holds while audio comes in, and hangs up at once when it is stopped, so the gadget keeps what did not arrive.
 - A recording made earlier gets its real start time.
+- A loop is cut into pieces with its marks, never transcribed, carried on after a break, and trimmed to the loop window.
 - A phone upload with its own transcript is kept as sent and not transcribed again; one without is transcribed; a repeat is not stored twice.
 - Uploads with a wrong key, a wrong file type, missing fields or too large a file are refused and leave nothing behind.
 - The status call shows each gadget and a recording in progress.

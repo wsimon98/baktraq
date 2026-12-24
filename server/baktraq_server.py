@@ -8,6 +8,9 @@ The gadget's connection:  ws(s)://<this server>/record/     header  Authorizatio
            optional: "from": number of the first packet that follows; "ended_ago": seconds since the recording ended
     binary one Opus packet per message
     text   {"type":"mark"}       bookmark "now"
+A "start" with "loop": true begins a loop: audio without a planned end. It is cut into pieces of 5 minutes in
+data/loop/, kept for [server] loop_hours, and never transcribed or mailed. Marks in a loop (keep, begin,
+end, bookmark) are noted with each piece. Making recordings out of a loop is the phone app's job.
     text   {"type":"stop"}       finish; the server answers {"type":"saved","seconds":N}
 The server answers "start" with {"type":"recording","id":...,"seconds":<in this file>,"packets":<held for this id>}
 and says {"type":"have","packets":N} every second or two while audio comes in: it holds every packet below N.
@@ -43,6 +46,7 @@ ID_RE = re.compile(r"^[0-9a-f]{8,32}$")
 MIN_SECONDS = 2
 MAX_LIVE_PER_GADGET = 4
 HAVE_EVERY = 25             # packets between two "have" messages (1.5 seconds of audio)
+LOOP_PIECE_SECONDS = 300    # a loop is cut into pieces of this length
 MIN_KEY_LENGTH = 24
 RATES = (8000, 12000, 16000, 24000, 48000)
 UPLOAD_TYPES = (".m4a", ".mp3", ".wav", ".ogg", ".opus", ".webm", ".flac", ".mp4")
@@ -161,7 +165,7 @@ def ogg_seconds(path):
 # ---- config ----------------------------------------------------------------------------------------------------
 DEFAULTS = {
     "server": {"host": "0.0.0.0", "port": 8750, "data_dir": "data", "idle_finish_seconds": 600, "max_hours": 6,
-               "keep_audio_days": 0, "max_upload_mb": 500},
+               "keep_audio_days": 0, "max_upload_mb": 500, "loop_hours": 4},
     "app": {"key": ""},
     "transcribe": {"url": "", "model": "whisper-1", "key_env": "BAKTRAQ_TRANSCRIBE_KEY", "language": "",
                    "timeout_seconds": 1800, "retry_seconds": 60, "max_tries": 20, "by": "server", "hold_minutes": 30},
@@ -262,8 +266,9 @@ def piece_id(rid, first):
 class Session:
     """One piece of a gadget's recording being received. `first` is the number of its first packet."""
 
-    def __init__(self, folder, rid, gadget, rate, first=0):
+    def __init__(self, folder, rid, gadget, rate, first=0, loop=False):
         self.rid, self.gadget, self.started = rid, gadget, time.time()
+        self.rate, self.loop, self.loop_marks = rate, loop, []
         self.id = rid if first == 0 else piece_id(rid, first)
         self.path = folder / ("%s_%s.ogg" % (time.strftime("%Y-%m-%d_%H%M%S", time.localtime(self.started)), self.id))
         self.ogg = OggOpus(self.path, rate)
@@ -294,7 +299,9 @@ class Receiver:
         self.seen = {}          # gadget name -> when it last talked to us (since this start)
         self.busy = set()       # recordings the worker is on right now
         self.held = {}          # gadget recording id -> number of packets held, over all its finished pieces
-        for meta_path in self.folder.glob("*.json"):
+        self.loop_folder = Path(cfg["server"]["data_dir"]) / "loop"     # pieces of loops: a rolling window, not recordings
+        self.loop_folder.mkdir(exist_ok=True)
+        for meta_path in list(self.folder.glob("*.json")) + list(self.loop_folder.glob("*.json")):
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 rid, end = str(meta["rid"]), int(meta["from"]) + int(meta["packets"])
@@ -364,6 +371,8 @@ class Receiver:
         try:
             async for msg in ws:
                 if msg.type == WSMsgType.BINARY:
+                    if session and session.loop and session.ogg.seconds >= LOOP_PIECE_SECONDS:
+                        session = self.next_loop_piece(session)
                     if session and session.ogg.seconds < max_seconds:
                         session.take(msg.data)
                         session.last_seen = self.seen[gadget] = time.time()
@@ -392,8 +401,10 @@ class Receiver:
                                 break
                             rate = data.get("sample_rate") if data.get("sample_rate") in RATES else 16000
                             held = self.held.get(rid, 0)       # from pieces of this recording finished earlier
-                            session = self.sessions[rid] = Session(self.folder, rid, gadget, rate, max(held, first or 0))
-                            log("%s started %s%s" % (gadget, rid, " (a later piece)" if held else ""))
+                            loop = data.get("loop") is True
+                            session = self.sessions[rid] = Session(self.loop_folder if loop else self.folder, rid, gadget, rate,
+                                                                   max(held, first or 0), loop)
+                            log("%s started %s%s%s" % (gadget, "loop " if loop else "", rid, " (a later piece)" if held else ""))
                         else:
                             held = session.next
                             log("%s resumed %s at %ds" % (gadget, rid, session.ogg.seconds))
@@ -406,6 +417,11 @@ class Receiver:
                         session.sockets += 1
                         session.last_seen = time.time()
                         await ws.send_json({"type": "recording", "id": rid, "seconds": int(session.ogg.seconds), "packets": held})
+                    elif kind == "mark" and session and session.loop:
+                        # In a loop a mark says what to keep. This server only notes it; the phone app acts on it.
+                        what = data.get("kind") if data.get("kind") in ("begin", "end", "bookmark") else "keep"
+                        if session.skip == 0:
+                            session.loop_marks.append({"at": int(session.ogg.seconds), "kind": what})
                     elif kind == "mark" and session:
                         at = int(session.ogg.seconds)
                         if session.skip == 0 and at not in session.marks[-1:]:
@@ -426,6 +442,14 @@ class Receiver:
             await ws.close()
         return ws
 
+    def next_loop_piece(self, session):
+        """Close the piece a loop is being written to and carry on in a new one, on the same connection."""
+        sockets = session.sockets
+        self.finish(session)
+        piece = self.sessions[session.rid] = Session(self.loop_folder, session.rid, session.gadget, session.rate, session.next, True)
+        piece.sockets, piece.ended_ago = sockets, session.ended_ago
+        return piece
+
     def finish(self, session):
         self.sessions.pop(session.rid, None)
         session.ogg.close()
@@ -442,6 +466,11 @@ class Receiver:
                 "started": int(started), "rid": session.rid, "from": session.first, "packets": packets}
         if session.first:
             meta["continues"] = session.rid
+        if session.loop:
+            # A piece of a loop: kept for [server] loop_hours, never transcribed or mailed.
+            meta.update(status="loop", loop=True, loop_marks=session.loop_marks)
+            self.write_meta(session.path, meta)
+            return seconds
         self.write_meta(session.path, meta)
         log("finished %s: %s, %d bytes" % (session.id, clock(seconds), session.path.stat().st_size))
         self.wake.set()
@@ -550,6 +579,12 @@ class Receiver:
             self.write_meta(audio, {"id": rid if ID_RE.match(rid) else secrets.token_hex(6), "gadget": "unknown",
                                     "seconds": seconds, "marks": [], "started": int(audio.stat().st_mtime - seconds)})
             log("recovered a recording cut off by a restart: %s" % clock(seconds))
+        loop_hours = float(self.cfg["server"]["loop_hours"])
+        if loop_hours > 0:      # a loop only reaches back this far
+            for audio in self.loop_folder.glob("*.ogg"):
+                if audio not in live and now - audio.stat().st_mtime > loop_hours * 3600:
+                    audio.unlink(missing_ok=True)
+                    audio.with_suffix(".json").unlink(missing_ok=True)
         keep = float(self.cfg["server"]["keep_audio_days"])
         if keep > 0:
             for meta_path in self.folder.glob("*.json"):

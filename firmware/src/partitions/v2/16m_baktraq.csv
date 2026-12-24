@@ -1,11 +1,11 @@
 # baktraq layout for 16 MB of flash.
-# Like the base firmware's 16m.csv, but the assets area is 1 MB (baktraq's assets are about 0.3 MB) and the
-# 7 MB after it is "store": recordings kept on the gadget while no receiver can be reached (about 45 minutes).
+# One firmware slot (baktraq is installed over USB, so the base firmware's spare slot for over-the-air updates
+# is not needed), 1 MB of assets (baktraq's are about 0.3 MB), and everything after that is "store": audio kept
+# on the gadget while no receiver can be reached. 11 MB is about 70 minutes.
 # Name,   Type, SubType, Offset,  Size, Flags
 nvs,      data, nvs,     0x9000,    0x4000,
 otadata,  data, ota,     0xd000,    0x2000,
 phy_init, data, phy,     0xf000,    0x1000,
 ota_0,    app,  ota_0,   0x20000,   0x3f0000,
-ota_1,    app,  ota_1,   ,          0x3f0000,
-assets,   data, spiffs,  0x800000,  0x100000,
-store,    data, 0x40,    0x900000,  0x700000,
+assets,   data, spiffs,  0x410000,  0x100000,
+store,    data, 0x40,    0x510000,  0xaf0000,

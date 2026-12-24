@@ -24,6 +24,7 @@ import io.github.wsimon98.baktraq.gadget.GadgetImport
 import io.github.wsimon98.baktraq.gadget.PhoneTranscription
 import io.github.wsimon98.baktraq.receiver.Finished
 import io.github.wsimon98.baktraq.receiver.LiveRecording
+import io.github.wsimon98.baktraq.receiver.LoopPiece
 import io.github.wsimon98.baktraq.receiver.RecordReceiver
 import io.github.wsimon98.baktraq.server.ServerSend
 import io.github.wsimon98.baktraq.ui.MainActivity
@@ -39,6 +40,11 @@ data class ReceiverState(
     /** The service is up and the port is open. */
     val listening: Boolean = false,
     val recordings: List<LiveRecording> = emptyList(),
+    val heldMs: Long = 0,
+    val loopNote: String? = null,
+    val lines: List<String> = emptyList(),
+    val partial: String = "",
+    val captionsAvailable: Boolean = false,
     val discoveryFailed: Boolean = false,
     val error: String? = null,
     /** The last thing that happened, in plain words ("Saved 1:15 from the gadget"). */
@@ -105,10 +111,9 @@ object GadgetInbox {
             return
         }
         val files = RecordReceiver.leftovers(inbox)
-        if (files.isEmpty()) return
         val app = ctx.applicationContext
-        exec.execute {
-            files.forEach { f ->
+        GadgetLoops.recover(app, files) { f ->
+            exec.execute {
                 runCatching { RecordReceiver.recover(f)?.let { save(app, it) } }
                     .onFailure { Log.e("baktraq", "Gadget recording kept for later", it) }
             }
@@ -137,6 +142,13 @@ object GadgetInbox {
 /** Runs [RecordReceiver] while "Receive on this phone" is on, with a quiet ongoing notification. */
 class ReceiverService : Service() {
     private lateinit var prefs: Prefs
+    private val timer = android.os.Handler(android.os.Looper.getMainLooper())
+    private val maintenance = object : Runnable {
+        override fun run() {
+            GadgetLoops.trim(applicationContext)
+            timer.postDelayed(this, 60_000)
+        }
+    }
     private var rx: RecordReceiver? = null
     private lateinit var discovery: ReceiverDiscovery
     private var wake: PowerManager.WakeLock? = null
@@ -171,7 +183,8 @@ class ReceiverService : Service() {
 
     private fun startReceiver() {
         val port = prefs.receiverPort
-        val r = RecordReceiver(GadgetInbox.dir(this), prefs.receiverKey, port, listener)
+        val r = RecordReceiver(GadgetInbox.dir(this), prefs.receiverKey, port, listener, sounds = { prefs.gadgetSounds },
+            keepMinutes = { prefs.keepMinutes })
         try {
             r.start()
         } catch (e: IOException) {
@@ -183,6 +196,8 @@ class ReceiverService : Service() {
             return
         }
         rx = r
+        GadgetLoops.receiver = r
+        timer.post(maintenance)
         GadgetReceiver.update { it.copy(listening = true, discoveryFailed = false, error = null) }
         discovery.start(prefs.receiverServiceName, r.localPort)
         notifyNow(force = true)
@@ -192,17 +207,38 @@ class ReceiverService : Service() {
         discovery.stop()
         val r = rx ?: return
         rx = null
+        timer.removeCallbacks(maintenance)
         r.stop()
+        GadgetLoops.receiver = null
         releaseLocks()
     }
 
+    private var captions: GadgetCaptions? = null
     private val listener = object : RecordReceiver.Listener {
+        override fun onCaptionPacket(id: String, data: ByteArray) {
+            captions?.offer(id, data)
+        }
+
         override fun onLive(recordings: List<LiveRecording>, hasOpenSession: Boolean) {
+            runCatching {
+                val id = recordings.firstOrNull { !it.madeEarlier }?.id
+                if (captions?.id != id) {
+                    captions?.close()
+                    captions = id?.let { GadgetCaptions(applicationContext, it) }
+                }
+            }
             val wasReceiving = GadgetReceiver.state.value.recordings.isNotEmpty()
             GadgetReceiver.update { it.copy(recordings = recordings) }
             if (hasOpenSession) runCatching { holdLocks() } else releaseLocks()
             notifyNow(force = wasReceiving != recordings.isNotEmpty())
         }
+
+        override fun onLoopMark(id: String, timeMs: Long, kind: String) =
+            GadgetLoops.mark(applicationContext, id, timeMs, kind)
+
+        override fun onLoopPiece(piece: LoopPiece) = GadgetLoops.piece(applicationContext, piece)
+
+        override fun onLoopEnd(id: String, endMs: Long) = GadgetLoops.end(applicationContext, id, endMs)
 
         override fun onFinished(rec: Finished) {
             GadgetInbox.accept(this@ReceiverService, rec)
@@ -221,7 +257,7 @@ class ReceiverService : Service() {
         if (wake == null) {
             wake = getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "baktraq:receiving").apply {
-                    setReferenceCounted(false); acquire(7 * 3600_000L)
+                    setReferenceCounted(false); acquire()
                 }
         }
         if (wifi == null) {
@@ -254,7 +290,9 @@ class ReceiverService : Service() {
 
     private fun text(): String {
         val s = GadgetReceiver.state.value
+        val loop = s.recordings.firstOrNull { it.loop && !it.madeEarlier }
         return when {
+            loop != null -> "Gadget is looping, " + Fmt.dur(loop.seconds * 1000L)
             else -> s.receiving?.let { "Receiving from the gadget, " + Fmt.dur(it * 1000L) }
                 ?: "Waiting for the gadget"
         }

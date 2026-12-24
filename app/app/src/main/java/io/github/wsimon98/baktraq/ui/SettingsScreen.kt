@@ -66,6 +66,16 @@ fun SettingsScreen(prefs: Prefs, onScreenOn: (Boolean) -> Unit) {
         PermissionsSection()
 
         Spacer(Modifier.height(22.dp))
+        SectionLabel("Gadget loop")
+        GadgetOptions("Loop length", prefs.loopWindowMinutes, listOf(30 to "30 min", 60 to "1 hour",
+            240 to "4 hours", 1440 to "24 hours", 0 to "Everything")) { prefs.loopWindowMinutes = it }
+        GadgetOptions("Keep button keeps the last", prefs.keepMinutes,
+            listOf(5, 15, 30).map { it to "$it minutes" }) { prefs.keepMinutes = it }
+        GadgetOptions("Gadget sounds", prefs.gadgetSounds,
+            listOf("off" to "Off", "low" to "Low", "high" to "High")) { prefs.gadgetSounds = it }
+        Text("The gadget picks this up the next time it connects", color = p.text2, fontSize = 13.sp)
+
+        Spacer(Modifier.height(22.dp))
         SectionLabel("Privacy and processing")
         SwitchRow("Device only", localOnly,
             detail = "Blocks every cloud API call. Your own server has its own switches below.") {
@@ -194,6 +204,18 @@ fun SettingsScreen(prefs: Prefs, onScreenOn: (Boolean) -> Unit) {
             "• Notification: Save, Mark and Stop while recording.",
             color = p.text2, fontSize = 14.sp, lineHeight = 20.sp)
         Spacer(Modifier.height(40.dp))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun <T> GadgetOptions(label: String, initial: T, options: List<Pair<T, String>>, set: (T) -> Unit) {
+    var selected by remember { mutableStateOf(initial) }
+    Text(label, color = Bk.colors.ink, modifier = Modifier.padding(vertical = 8.dp))
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        options.forEach { (value, title) ->
+            Pill(title, selected = selected == value) { selected = value; set(value) }
+        }
     }
 }
 

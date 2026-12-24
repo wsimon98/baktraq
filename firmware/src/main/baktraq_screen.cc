@@ -133,12 +133,13 @@ void BaktraqScreen::Tick() {
             Show(toast_, false);
         }
     }
-    if (look_ != Look::kRecording) {
+    if (look_ != Look::kRecording || dark_) {
         return;
     }
-    phase_ms_ = (phase_ms_ + kTickMs) % kBreathMs;
-    int half = kBreathMs / 2;
-    int away = phase_ms_ < half ? phase_ms_ : kBreathMs - phase_ms_;   // 0 .. half .. 0
+    int breath = loop_ ? kBreathMs * 2 : kBreathMs;                    // a loop breathes slowly
+    phase_ms_ = (phase_ms_ + kTickMs) % breath;
+    int half = breath / 2;
+    int away = phase_ms_ < half ? phase_ms_ : breath - phase_ms_;      // 0 .. half .. 0
     int opa = 255 - (away * 175) / half;                               // 255 down to 80 and back
     for (auto* bar : frame_) {
         lv_obj_set_style_bg_opa(bar, static_cast<lv_opa_t>(opa), 0);
@@ -160,7 +161,13 @@ void BaktraqScreen::ShowLogo(const char* line, const char* corner) {
     }
 }
 
-void BaktraqScreen::ShowRecording(int seconds, Where where) {
+void BaktraqScreen::ShowRecording(int seconds, Where where) { ShowRunning(seconds, where, false); }
+
+void BaktraqScreen::ShowLoop(int seconds, Where where) { ShowRunning(seconds, where, true); }
+
+void BaktraqScreen::SetDark(bool dark) { dark_ = dark; }
+
+void BaktraqScreen::ShowRunning(int seconds, Where where, bool loop) {
     if (root_ == nullptr) {
         return;
     }
@@ -170,10 +177,17 @@ void BaktraqScreen::ShowRecording(int seconds, Where where) {
     } else {
         snprintf(text, sizeof(text), "%d:%02d", seconds / 60, seconds % 60);
     }
-    const char* line = where == Where::kSending ? "REC" : where == Where::kOnGadget ? "REC  on gadget" : "REC  connecting";
-    uint32_t color = where == Where::kSending ? kRed : where == Where::kOnGadget ? kAmber : kQuiet;
+    const char* line = loop ? (where == Where::kSending ? "LOOP" : where == Where::kOnGadget ? "LOOP  on gadget" : "LOOP  connecting")
+                            : (where == Where::kSending ? "REC" : where == Where::kOnGadget ? "REC  on gadget" : "REC  connecting");
+    uint32_t color = where == Where::kConnecting ? kQuiet : loop || where == Where::kOnGadget ? kAmber : kRed;
     DisplayLockGuard lock(display_);
     Apply(Look::kRecording);
+    if (loop != loop_) {
+        loop_ = loop;
+        for (auto* bar : frame_) {
+            lv_obj_set_style_bg_color(bar, lv_color_hex(loop ? kAmber : kRed), 0);
+        }
+    }
     if (shown_time_ != text) {
         shown_time_ = text;
         lv_label_set_text(timer_, text);

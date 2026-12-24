@@ -33,11 +33,7 @@ object GadgetImport {
         val tmp = RecordingStore.newTempAudio(id)
         return try {
             val samples = AudioDecode.toWav(ogg, tmp, RATE)
-            RecordingStore.commitAudio(id, tmp)
-            val dur = samples * 1000 / RATE
-            RecordingStore.save(Recording(id, title, startMs, dur, emptyList(),
-                bookmarksMs.filter { it in 0..dur }.distinct(), null, gadget = ref, continuesGadgetId = continuesGadgetId))
-            Result(id, true)
+            importWav(tmp, title, startMs, samples * 1000 / RATE, ref, id, bookmarksMs, continuesGadgetId)
         } catch (t: Throwable) {
             tmp.delete()
             Log.w(TAG, "Gadget audio could not be opened: " + t.javaClass.simpleName)
@@ -47,6 +43,15 @@ object GadgetImport {
                 continuesGadgetId = continuesGadgetId, problem = PROBLEM))
             Result(id, false)
         }
+    }
+
+    fun importWav(wav: File, title: String, startMs: Long, dur: Long, ref: String,
+                  id: String = java.util.UUID.randomUUID().toString(), bookmarksMs: List<Long> = emptyList(),
+                  continuesGadgetId: String? = null): Result {
+        RecordingStore.commitAudio(id, wav)
+        RecordingStore.save(Recording(id, title, startMs, dur, emptyList(),
+            bookmarksMs.filter { it in 0..dur }.distinct(), null, gadget = ref, continuesGadgetId = continuesGadgetId))
+        return Result(id, true)
     }
 
     /** Try opening a kept received file again. Returns an error message or null. */

@@ -6,6 +6,9 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -73,7 +76,21 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             BaktraqTheme {
-                AppScreens(prefs, micAsked) { SystemBars.apply(this@MainActivity, it) }
+                var shown by remember { mutableStateOf(prefs.consentShown) }
+                if (!shown) {
+                    Scaffold(containerColor = Bk.colors.background, contentColor = Bk.colors.ink) { padding ->
+                        Column(Modifier.fillMaxSize().padding(padding).padding(24.dp).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                            LogoMark(36.dp)
+                            ScreenTitle("Before you record")
+                            Text("baktraq records what is said around you. Tell the people you record, and get their consent where the law asks for it.")
+                            Pill("Got it", style = PillStyle.Primary) {
+                                prefs.consentShown = true
+                                shown = true
+                            }
+                        }
+                    }
+                } else AppScreens(prefs, micAsked) { SystemBars.apply(this@MainActivity, it) }
             }
         }
     }

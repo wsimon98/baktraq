@@ -25,19 +25,29 @@ class RecordReceiverTest {
     private lateinit var dir: File
     private lateinit var rx: RecordReceiver
     private val finished = LinkedBlockingQueue<Finished>()
+    private val pieces = LinkedBlockingQueue<LoopPiece>()
+    private val loopEnds = LinkedBlockingQueue<String>()
     private val dropped = LinkedBlockingQueue<Pair<String, Int>>()
     private var port = 0
 
     private fun startReceiver(
         idleMs: Long = 10 * 60_000L,
         now: () -> Long = System::currentTimeMillis,
+        cut: Long = RecordReceiver.LOOP_PIECE_MS,
+        sound: String? = null,
+        keep: Int? = null,
+        caption: (ByteArray) -> Unit = {},
         live: (List<LiveRecording>) -> Unit = {},
     ) {
         rx = RecordReceiver(dir, key, 0, object : RecordReceiver.Listener {
             override fun onLive(recordings: List<LiveRecording>, hasOpenSession: Boolean) = live(recordings)
             override fun onFinished(rec: Finished) { finished.add(rec) }
+            override fun onCaptionPacket(id: String, data: ByteArray) = caption(data)
+            override fun onLoopPiece(piece: LoopPiece) { pieces.add(piece) }
+            override fun onLoopEnd(id: String, endMs: Long) { loopEnds.add(id) }
             override fun onDropped(id: String, seconds: Int) { dropped.add(id to seconds) }
-        }, idleFinishMs = idleMs, bind = InetAddress.getLoopbackAddress(), now = now)
+        }, idleFinishMs = idleMs, bind = InetAddress.getLoopbackAddress(), now = now, loopPieceMs = cut, sounds = { sound },
+            keepMinutes = { keep })
         rx.start()
         port = rx.localPort
     }
@@ -52,8 +62,11 @@ class RecordReceiverTest {
         dir.deleteRecursively()
     }
 
-    private fun start(c: TestClient, id: String, from: Long? = null, endedAgo: Long? = null): Map<String, Any?> {
+    private fun start(c: TestClient, id: String, from: Long? = null, endedAgo: Long? = null, loop: Boolean = false,
+                      more: Boolean = false): Map<String, Any?> {
         val message = mutableMapOf<String, Any?>("type" to "start", "id" to id, "sample_rate" to 16000, "frame_ms" to 60)
+        if (loop) message["loop"] = true
+        if (more) message["more"] = true
         from?.let { message["from"] = it }
         endedAgo?.let { message["ended_ago"] = it }
         c.text(Json.write(message))
@@ -61,6 +74,144 @@ class RecordReceiverTest {
     }
 
     private fun audioFiles() = dir.listFiles { f -> f.name.endsWith(".ogg") }.orEmpty()
+
+    @Test fun loopCutsAndReplay() {
+        rx.stop()
+        startReceiver(cut = 180, sound = "low")
+        val id = "abcd1234"
+        val a = TestClient.connect(port, key)
+        assertEquals(mapOf("sounds" to "low"), start(a, id, 0, loop = true)["settings"])
+        fun send(c: TestClient, n: Int) = c.binary(packet + n.toByte())
+        send(a, 0)
+        mark(a)
+        send(a, 1)
+        a.text("""{"type":"mark","kind":"begin"}""")
+        send(a, 2)
+        send(a, 3)
+        a.drop()
+        val b = TestClient.connect(port, key)
+        assertEquals(4, start(b, id, 1, loop = true).int("packets"))
+        mark(b)
+        for (n in 1..4) send(b, n)
+        b.text("""{"type":"mark","kind":"end"}""")
+        send(b, 5)
+        send(b, 6)
+        stop(b)
+        assertEquals(listOf(0L, 3L, 6L), pieces.map { it.firstPacket })
+        assertEquals(listOf(180L, 180L, 60L), pieces.map { it.durationMs })
+        assertEquals(listOf(LoopMark(60, "keep"), LoopMark(120, "begin")), pieces.first().marks)
+        assertEquals(listOf(LoopMark(120, "end")), pieces.elementAt(1).marks)
+        assertEquals((0..6).toList(), pieces.flatMap { p ->
+            OggReader.pages(p.file.readBytes()).flatMap { it.packets }.drop(2).map { it.last().toInt() }
+        })
+        assertNull(finished.poll())
+    }
+
+    @Test fun loopGapAndOptionalSettings() {
+        val a = TestClient.connect(port, key)
+        assertTrue("settings" !in start(a, "abcd1234", 0, loop = true))
+        a.binary(packet)
+        a.drop()
+        val b = TestClient.connect(port, key)
+        start(b, "abcd1234", 9, loop = true)
+        b.binary(packet)
+        stop(b)
+        assertEquals(listOf(0L, 9L), pieces.map { it.firstPacket })
+    }
+
+    @Test fun throwingCaptionSinkOnlySeesNewLiveAudio() {
+        rx.stop()
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        startReceiver(caption = { calls.incrementAndGet(); error("caption failure") })
+        fun send(from: Long, ago: Long? = null) {
+            val c = TestClient.connect(port, key)
+            start(c, "abcd1234", from, ago)
+            repeat(10) { c.binary(packet) }
+            stop(c)
+        }
+        send(0)
+        send(5)
+        send(15, 20)
+        assertEquals(15, calls.get())
+        assertEquals(listOf(10, 5, 10), finished.map { audioPackets(it) })
+    }
+
+    @Test fun aStretchWithMoreToComeDoesNotEndTheLoop() {
+        val a = TestClient.connect(port, key)
+        start(a, "abcd1234", 0, 30, loop = true, more = true)
+        repeat(5) { a.binary(packet) }
+        stop(a)
+        assertEquals(1, pieces.size)
+        assertTrue(loopEnds.isEmpty())
+        val b = TestClient.connect(port, key)
+        start(b, "abcd1234", 5, 10, loop = true)
+        repeat(5) { b.binary(packet) }
+        stop(b)
+        assertEquals(listOf(0L, 5L), pieces.map { it.firstPacket })
+        assertEquals(listOf("abcd1234"), loopEnds.toList())
+    }
+
+    @Test fun aLiveLoopCanBeCutAtOnce() {
+        val c = TestClient.connect(port, key)
+        start(c, "abcd1234", 0, loop = true)
+        repeat(7) { c.binary(packet) }
+        c.text("{\"type\":\"mark\"}")
+        c.text("{\"type\":\"mark\",\"kind\":\"bookmark\"}")
+        repeat(18) { c.binary(packet) }
+        assertTrue(c.readText()!!.contains("have"))   // the receiver has read this far, marks included
+        rx.cutLoop("abcd1234")
+        assertEquals(1, pieces.size)
+        assertEquals(listOf("keep", "bookmark"), pieces.first().marks.map { it.kind })
+        repeat(3) { c.binary(packet) }
+        stop(c)
+        assertEquals(listOf(0L, 25L), pieces.map { it.firstPacket })
+        assertEquals(listOf("abcd1234"), loopEnds.toList())
+    }
+
+    @Test fun settingsCarrySoundsAndKeepMinutes() {
+        rx.stop()
+        startReceiver(sound = "high", keep = 15)
+        val c = TestClient.connect(port, key)
+        val settings = Json.asObj(start(c, "abcd1234", 0, loop = true)["settings"])!!
+        assertEquals("high", settings.string("sounds"))
+        assertEquals(15, settings.int("keep_minutes"))
+        c.drop()
+    }
+
+    @Test fun uploadedLoopTimesCountBackFromEnd() {
+        rx.stop()
+        startReceiver(cut = 120, now = { 20000L })
+        val c = TestClient.connect(port, key)
+        start(c, "abcd1234", 0, 5, loop = true)
+        repeat(5) { c.binary(packet) }
+        stop(c)
+        val expected = listOf(14700L, 14820L, 14940L)
+        assertEquals(expected, pieces.map { it.startedAtMs })
+        assertEquals(expected, pieces.map { RecordReceiver.recover(it.file)!!.startedAtMs })
+    }
+
+    @Test fun idleLoopKeepsOnePacket() {
+        rx.stop()
+        startReceiver(idleMs = 250)
+        val c = TestClient.connect(port, key)
+        start(c, "abcd1234", 0, loop = true)
+        c.binary(packet)
+        assertEquals(60L, pieces.poll(4, TimeUnit.SECONDS)?.durationMs)
+        assertNull(finished.poll())
+        c.drop()
+    }
+
+    @Test fun wipeCutsOpenPieceWithoutResettingPacketHistory() {
+        val c = TestClient.connect(port, key)
+        start(c, "abcd1234", 0, loop = true)
+        repeat(25) { c.binary(packet) }
+        assertEquals("have", Json.obj(c.readText()!!)!!.string("type"))
+        rx.wipeLoop { pieces.clear() }
+        c.binary(packet)
+        stop(c)
+        assertEquals(25L, pieces.single().firstPacket)
+        assertEquals(60L, pieces.single().durationMs)
+    }
 
     @Test fun wholePath() {
         val id = "0123abcd4567ef89"

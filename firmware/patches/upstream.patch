@@ -33,18 +33,20 @@ index cee61b1..812cde0 100644
      string "Default OTA URL"
      default "https://api.tenclass.net/xiaozhi/ota/"
 diff --git a/main/application.cc b/main/application.cc
-index e1f0719..7f39742 100644
+index e1f0719..2e8eab8 100644
 --- a/main/application.cc
 +++ b/main/application.cc
-@@ -1,4 +1,7 @@
+@@ -1,4 +1,9 @@
  #include "application.h"
 +#include "baktraq_find.h"
++#include <esp_timer.h>
 +#include "baktraq_recorder.h"
++#include "baktraq_store.h"
 +#include "baktraq_screen.h"
  #include "assets.h"
  #include "assets/lang_config.h"
  #include "audio_codec.h"
-@@ -70,6 +73,7 @@ void Application::Initialize() {
+@@ -70,6 +75,7 @@ void Application::Initialize() {
      // Setup the display
      auto display = board.GetDisplay();
      display->SetupUI();
@@ -52,15 +54,19 @@ index e1f0719..7f39742 100644
      // Print board name/version info
      display->SetChatMessage("system", SystemInfo::GetUserAgent().c_str());
  
-@@ -177,6 +181,7 @@ void Application::Initialize() {
+@@ -177,6 +183,11 @@ void Application::Initialize() {
      });
  
      // Start network asynchronously
++    {
++        Settings baktraq("wifi", false);
++        sounds_ = baktraq.GetInt("sounds", -1);
++    }
 +    BaktraqRecorder::GetInstance().Begin();
      board.StartNetwork();
  
      // Update the status bar immediately to show the network state
-@@ -249,6 +254,10 @@ void Application::Run() {
+@@ -249,6 +260,10 @@ void Application::Run() {
  
          if (bits & MAIN_EVENT_SEND_AUDIO) {
              while (auto packet = audio_service_.PopPacketFromSendQueue()) {
@@ -71,7 +77,7 @@ index e1f0719..7f39742 100644
                  if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                      // Drop the remaining packets. Leaving them in the queue would
                      // stall the Opus codec task (it waits for queue space), which in
-@@ -285,6 +294,7 @@ void Application::Run() {
+@@ -285,6 +300,7 @@ void Application::Run() {
              clock_ticks_++;
              auto display = Board::GetInstance().GetDisplay();
              display->UpdateStatusBar();
@@ -79,7 +85,7 @@ index e1f0719..7f39742 100644
  
              // Print debug info every 10 seconds
              if (clock_ticks_ % 10 == 0) {
-@@ -302,6 +312,7 @@ void Application::Run() {
+@@ -302,6 +318,7 @@ void Application::Run() {
  
  void Application::HandleNetworkConnectedEvent() {
      ESP_LOGI(TAG, "Network connected");
@@ -87,7 +93,7 @@ index e1f0719..7f39742 100644
      auto state = GetDeviceState();
  
      if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
-@@ -470,6 +481,12 @@ void Application::CheckNewVersion() {
+@@ -470,6 +487,12 @@ void Application::CheckNewVersion() {
      int retry_delay = 10;  // Initial retry delay in seconds
  
      auto& board = Board::GetInstance();
@@ -100,7 +106,7 @@ index e1f0719..7f39742 100644
      while (true) {
          auto display = board.GetDisplay();
          display->SetStatus(Lang::Strings::CHECKING_NEW_VERSION);
-@@ -564,9 +581,13 @@ void Application::InitializeProtocol() {
+@@ -564,9 +587,13 @@ void Application::InitializeProtocol() {
          protocol_ = std::make_unique<MqttProtocol>();
      } else if (ota_->HasWebsocketConfig()) {
          protocol_ = std::make_unique<WebsocketProtocol>();
@@ -115,7 +121,7 @@ index e1f0719..7f39742 100644
      }
  
      protocol_->OnConnected([this]() { DismissAlert(); });
-@@ -593,7 +614,7 @@ void Application::InitializeProtocol() {
+@@ -593,7 +620,7 @@ void Application::InitializeProtocol() {
      });
  
      protocol_->OnAudioChannelClosed([this, &board]() {
@@ -124,7 +130,7 @@ index e1f0719..7f39742 100644
          Schedule([this]() {
              auto display = Board::GetInstance().GetDisplay();
              display->SetChatMessage("system", "");
-@@ -781,6 +802,7 @@ void Application::Alert(const char* status, const char* message, const char* emo
+@@ -781,6 +808,7 @@ void Application::Alert(const char* status, const char* message, const char* emo
      display->SetStatus(status);
      display->SetEmotion(emotion);
      display->SetChatMessage("system", message);
@@ -132,7 +138,7 @@ index e1f0719..7f39742 100644
      if (!sound.empty()) {
          audio_service_.PlaySound(sound);
      }
-@@ -802,7 +824,169 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
+@@ -802,7 +830,327 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
  
  void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
  
@@ -140,6 +146,27 @@ index e1f0719..7f39742 100644
 +
 +void Application::ToggleRecording() {
 +    Schedule([this]() {
++        if (looping_) {
++            // A recording inside the loop. The receiver keeps the minutes before it too.
++            auto& recorder = BaktraqRecorder::GetInstance();
++            char text[48];
++            if (!loop_recording_) {
++                recorder.Mark(BaktraqStore::kMarkBegin);
++                loop_recording_ = true;
++                loop_recording_from_ = recorder.Seconds();
++                snprintf(text, sizeof(text), "Recording, with the %d min before", recorder.KeepMinutes());
++                PlayChime(Chime::kStart);
++            } else {
++                recorder.Mark(BaktraqStore::kMarkEnd);
++                loop_recording_ = false;
++                snprintf(text, sizeof(text), "Recording kept. Loop goes on.");
++                PlayChime(Chime::kStop);
++            }
++            BaktraqWake();
++            UpdateBaktraqScreen();
++            BaktraqNotify(text, 3000);
++            return;
++        }
 +        if (recording_) {
 +            StopRecording();
 +        } else {
@@ -148,18 +175,129 @@ index e1f0719..7f39742 100644
 +    });
 +}
 +
-+void Application::MarkRecording() {
++void Application::ToggleLoop() {
 +    Schedule([this]() {
-+        if (!recording_) {
++        if (looping_) {
++            StopRecording();
++        } else if (recording_) {
++            BaktraqNotify("Recording. Hold to stop.", 3000);
++        } else {
++            StartRecording(true);
++        }
++    });
++}
++
++void Application::BaktraqTap() {
++    Schedule([this]() {
++        auto& recorder = BaktraqRecorder::GetInstance();
++        if (recorder.IsReplaying()) {
++            recorder.StopReplay();
 +            return;
 +        }
-+        auto& recorder = BaktraqRecorder::GetInstance();
-+        recorder.Mark();
-+        int seconds = recorder.Seconds();
-+        char text[32];
++        char text[40];
++        if (!recording_) {
++            auto state = GetDeviceState();
++            if (protocol_ == nullptr && (state == kDeviceStateIdle || state == kDeviceStateStarting)) {
++                BaktraqStatus(true);
++            } else {
++                ToggleChatState();
++            }
++            return;
++        }
++        if (looping_ && !loop_recording_) {
++            recorder.Mark(BaktraqStore::kMarkPlain);
++            snprintf(text, sizeof(text), "Kept the last %d min", recorder.KeepMinutes());
++            BaktraqNotify(text, 3000);
++            PlayChime(Chime::kKeep);
++            return;
++        }
++        recorder.Mark(looping_ ? BaktraqStore::kMarkBookmark : BaktraqStore::kMarkPlain);
++        int seconds = recorder.Seconds() - (looping_ ? loop_recording_from_ : 0);
 +        snprintf(text, sizeof(text), "Bookmark %d:%02d", seconds / 60, seconds % 60);
 +        BaktraqNotify(text, 2000);
 +    });
++}
++
++void Application::BaktraqReplay() {
++    Schedule([this]() {
++        auto& recorder = BaktraqRecorder::GetInstance();
++        if (recorder.IsReplaying()) {
++            recorder.StopReplay();
++            return;
++        }
++        if (recording_ || GetDeviceState() != kDeviceStateIdle) {
++            return;
++        }
++        audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);   // this also switches the speaker on
++        BaktraqNotify(recorder.Replay() ? "Playing the last 30 s" : "Nothing to play yet", 3000);
++    });
++}
++
++// What a tap shows when there is nothing else for it to do.
++void Application::BaktraqStatus(bool look) {
++    auto& recorder = BaktraqRecorder::GetInstance();
++    if (recording_) {
++        return;
++    }
++    int level = 0;
++    bool charging = false, discharging = false;
++    Board::GetInstance().GetBatteryLevel(level, charging, discharging);
++    char phone[24];
++    int seen = recorder.SecondsSinceReceiver();
++    if (!BaktraqRecorder::HasReceiver()) {
++        snprintf(phone, sizeof(phone), "No phone set");
++    } else if (!BaktraqNetworkUp() || (seen < 0 && !look)) {
++        snprintf(phone, sizeof(phone), "Phone not found");
++    } else if (seen < 0) {
++        snprintf(phone, sizeof(phone), "Looking for phone");
++    } else if (seen < 120) {
++        snprintf(phone, sizeof(phone), "Phone here");
++    } else {
++        snprintf(phone, sizeof(phone), "Phone %d min ago", seen / 60);
++    }
++    int room = static_cast<int>(BaktraqStore::GetInstance().FreeBytes() / 1024 / 160);   // about 160 KB a minute
++    char text[96];
++    snprintf(text, sizeof(text), "%d%%%s  %s\n%s\n%d waiting\n%d min free", level, charging ? "+" : "",
++             BaktraqNetworkUp() ? "Wi-Fi ok" : "No Wi-Fi", phone, recorder.Waiting(), room);
++    BaktraqNotify(text, 6000);
++    if (look) {
++        recorder.LookForReceiver();   // sends what is waiting, or just asks whether the receiver is there
++    }
++}
++
++void Application::BaktraqSetSounds(int level) {
++    if (level == sounds_ || level < 0 || level > 2) {
++        return;
++    }
++    sounds_ = level;
++    Settings settings("wifi", true);
++    settings.SetInt("sounds", level);
++    if (level > 0) {
++        Board::GetInstance().GetAudioCodec()->SetOutputVolume(level == 2 ? 85 : 40);
++    }
++    ESP_LOGI(TAG, "Sounds set by the receiver: %d", level);
++}
++
++void Application::PlayChime(Chime chime) {
++    if (sounds_ == 0) {
++        return;
++    }
++    audio_service_.PlaySound(chime == Chime::kStart ? Lang::Sounds::OGG_BAKTRAQ_START
++                             : chime == Chime::kStop ? Lang::Sounds::OGG_BAKTRAQ_STOP
++                             : chime == Chime::kLoopOn ? Lang::Sounds::OGG_BAKTRAQ_LOOP_ON
++                             : chime == Chime::kLoopOff ? Lang::Sounds::OGG_BAKTRAQ_LOOP_OFF
++                             : chime == Chime::kKeep ? Lang::Sounds::OGG_BAKTRAQ_KEEP : Lang::Sounds::OGG_EXCLAMATION);
++}
++
++// In a loop the screen goes dark after half a minute; any press lights it again.
++void Application::BaktraqWake() {
++    loop_lit_until_ = esp_timer_get_time() + 30 * 1000000LL;
++    if (loop_dark_.exchange(false)) {
++        BaktraqScreen::GetInstance().SetDark(false);
++        if (auto* backlight = Board::GetInstance().GetBacklight()) {
++            backlight->RestoreBrightness();
++        }
++    }
 +}
 +
 +void Application::ApplyRecordingAudio() {
@@ -182,9 +320,20 @@ index e1f0719..7f39742 100644
 +    auto& recorder = BaktraqRecorder::GetInstance();
 +    auto state = GetDeviceState();
 +    if (recording_) {
-+        screen.ShowRecording(recorder.Seconds(), recorder.IsOnGadget() ? BaktraqScreen::Where::kOnGadget
-+                                                 : recorder.IsSending() ? BaktraqScreen::Where::kSending
-+                                                 : BaktraqScreen::Where::kConnecting);
++        auto where = recorder.IsOnGadget() ? BaktraqScreen::Where::kOnGadget
++                   : recorder.IsSending() ? BaktraqScreen::Where::kSending : BaktraqScreen::Where::kConnecting;
++        if (looping_ && !loop_recording_) {
++            screen.ShowLoop(recorder.Seconds(), where);
++            if (!loop_dark_ && esp_timer_get_time() > loop_lit_until_) {
++                loop_dark_ = true;
++                screen.SetDark(true);
++                if (auto* backlight = Board::GetInstance().GetBacklight()) {
++                    backlight->SetBrightness(0);
++                }
++            }
++        } else {
++            screen.ShowRecording(recorder.Seconds() - (looping_ ? loop_recording_from_ : 0), where);
++        }
 +        return;
 +    }
 +    if (state != kDeviceStateIdle && state != kDeviceStateStarting && state != kDeviceStateActivating &&
@@ -212,7 +361,7 @@ index e1f0719..7f39742 100644
 +    screen.ShowLogo(line, corner);
 +}
 +
-+void Application::StartRecording() {
++void Application::StartRecording(bool loop) {
 +    auto& board = Board::GetInstance();
 +    auto display = board.GetDisplay();
 +    auto& recorder = BaktraqRecorder::GetInstance();
@@ -227,11 +376,14 @@ index e1f0719..7f39742 100644
 +        BaktraqNotify("Can't record right now", 3000);
 +        return;
 +    }
-+    if (!recorder.Start()) {
++    if (!recorder.Start(loop)) {
 +        BaktraqNotify(BaktraqRecorder::HasReceiver() ? "Recorder not ready" : "No receiver set. Open Wi-Fi set-up.", 4000);
 +        return;
 +    }
 +    recording_ = true;
++    looping_ = loop;
++    loop_recording_ = false;
++    BaktraqWake();
 +    last_error_message_.clear();
 +    board.SetPowerSaveLevel(PowerSaveLevel::BALANCED);
 +    if (state == kDeviceStateListening || state == kDeviceStateSpeaking) {
@@ -245,6 +397,10 @@ index e1f0719..7f39742 100644
 +        SetDeviceState(kDeviceStateIdle);
 +    } else {
 +        ApplyRecordingAudio();
++        PlayChime(loop ? Chime::kLoopOn : Chime::kStart);   // after the audio is set up, which empties the player
++    }
++    if (loop) {
++        BaktraqNotify("Loop on", 2500);
 +    }
 +    (void)display;
 +}
@@ -254,7 +410,13 @@ index e1f0719..7f39742 100644
 +    while (auto packet = audio_service_.PopPacketFromSendQueue()) {
 +        recorder.Push(std::move(packet));
 +    }
++    if (loop_recording_) {
++        recorder.Mark(BaktraqStore::kMarkEnd);   // the recording inside the loop ends with it
++    }
 +    recording_ = false;
++    looping_ = false;
++    loop_recording_ = false;
++    BaktraqWake();
 +    recorder.Stop();
 +    if (GetDeviceState() == kDeviceStateIdle) {
 +        audio_service_.EnableVoiceProcessing(false);
@@ -276,7 +438,9 @@ index e1f0719..7f39742 100644
 +    snprintf(text, sizeof(text), count == 1 ? "Sent 1 kept recording" : "Sent %d kept recordings", count);
 +    BaktraqNotify(text, 5000);
 +    UpdateBaktraqScreen();
-+    audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
++    if (sounds_ != 0) {
++        audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
++    }
 +}
 +
 +void Application::OnRecordingFinished(const std::string& message, bool saved) {
@@ -292,7 +456,7 @@ index e1f0719..7f39742 100644
 +    }
 +    UpdateBaktraqScreen();
 +    BaktraqNotify(message.c_str(), 5000);
-+    audio_service_.PlaySound(saved ? Lang::Sounds::OGG_SUCCESS : Lang::Sounds::OGG_EXCLAMATION);
++    PlayChime(!saved ? Chime::kProblem : message.rfind("Loop", 0) == 0 ? Chime::kLoopOff : Chime::kStop);
 +}
 +
  void Application::HandleToggleChatEvent() {
@@ -302,7 +466,7 @@ index e1f0719..7f39742 100644
      auto state = GetDeviceState();
  
      if (state == kDeviceStateNotifying) {
-@@ -814,8 +998,7 @@ void Application::HandleToggleChatEvent() {
+@@ -814,8 +1162,7 @@ void Application::HandleToggleChatEvent() {
          SetDeviceState(kDeviceStateIdle);
          return;
      } else if (state == kDeviceStateWifiConfiguring) {
@@ -312,7 +476,7 @@ index e1f0719..7f39742 100644
          return;
      } else if (state == kDeviceStateAudioTesting) {
          audio_service_.EnableAudioTesting(false);
-@@ -824,7 +1007,10 @@ void Application::HandleToggleChatEvent() {
+@@ -824,7 +1171,10 @@ void Application::HandleToggleChatEvent() {
      }
  
      if (!protocol_) {
@@ -324,7 +488,7 @@ index e1f0719..7f39742 100644
          return;
      }
  
-@@ -878,8 +1064,7 @@ void Application::HandleStartListeningEvent() {
+@@ -878,8 +1228,7 @@ void Application::HandleStartListeningEvent() {
          SetDeviceState(kDeviceStateIdle);
          return;
      } else if (state == kDeviceStateWifiConfiguring) {
@@ -334,7 +498,7 @@ index e1f0719..7f39742 100644
          return;
      }
  
-@@ -920,7 +1105,7 @@ void Application::HandleStopListeningEvent() {
+@@ -920,7 +1269,7 @@ void Application::HandleStopListeningEvent() {
  }
  
  void Application::HandleWakeWordDetectedEvent() {
@@ -343,7 +507,7 @@ index e1f0719..7f39742 100644
          return;
      }
  
-@@ -1018,6 +1203,9 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
+@@ -1018,6 +1367,9 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
  }
  
  void Application::HandleStateChangedEvent() {
@@ -353,7 +517,7 @@ index e1f0719..7f39742 100644
      DeviceState new_state = state_machine_.GetState();
      clock_ticks_ = 0;
      // Any state change invalidates a pending deferred listening start;
-@@ -1035,6 +1223,13 @@ void Application::HandleStateChangedEvent() {
+@@ -1035,6 +1387,13 @@ void Application::HandleStateChangedEvent() {
              // Keep a just-raised network error visible. SetDeviceState(idle)
              // queues STATE_CHANGED after Alert(), and the idle handler would
              // otherwise wipe the status, emotion, and chat message.
@@ -367,7 +531,7 @@ index e1f0719..7f39742 100644
              if (last_error_message_.empty()) {
                  display->SetStatus(Lang::Strings::STANDBY);
                  display->ClearChatMessages();  // Clear messages first
-@@ -1395,6 +1590,10 @@ bool Application::CanEnterSleepMode() {
+@@ -1395,6 +1754,10 @@ bool Application::CanEnterSleepMode() {
          return false;
      }
  
@@ -379,7 +543,7 @@ index e1f0719..7f39742 100644
          return false;
      }
 diff --git a/main/application.h b/main/application.h
-index 1fa825e..ce0a280 100644
+index 1fa825e..1fbd42b 100644
 --- a/main/application.h
 +++ b/main/application.h
 @@ -1,6 +1,7 @@
@@ -390,27 +554,41 @@ index 1fa825e..ce0a280 100644
  #include <freertos/FreeRTOS.h>
  #include <freertos/event_groups.h>
  #include <freertos/task.h>
-@@ -118,6 +119,14 @@ public:
+@@ -118,6 +119,20 @@ public:
      AecMode GetAecMode() const { return aec_mode_; }
      void PlaySound(const std::string_view& sound);
      AudioService& GetAudioService() { return audio_service_; }
 +
 +    // baktraq recorder (see baktraq_recorder.h). Safe to call from any task.
-+    void ToggleRecording();
-+    void MarkRecording();
-+    bool IsRecording() const { return recording_; }
++    void ToggleRecording();                // a hold
++    void ToggleLoop();                     // a double tap: loop on or off
++    void BaktraqTap();                     // a tap: status, a bookmark, or "keep" in a loop
++    void BaktraqReplay();                  // a triple tap: play the last half minute
++    void BaktraqWake();                    // any press lights the screen again
++    void BaktraqStatus(bool look);         // main task only; look = also ask whether the receiver is there
++    void BaktraqSetSounds(int level);      // main task only; 0 off, 1 low, 2 high
++    bool IsRecording() const { return recording_; }   // the microphone belongs to the recorder (a loop too)
++    bool IsLooping() const { return looping_; }
 +    void OnRecordingFinished(const std::string& message, bool saved);   // main task only
 +    void OnStoredRecordingsSent(int count);                             // main task only
 +    void StopRecordingStorageFull();                                    // main task only
      
      /**
       * Reset protocol resources (thread-safe)
-@@ -152,6 +161,12 @@ private:
+@@ -152,6 +167,20 @@ private:
      bool startup_completed_ = false;
      bool pending_startup_wake_word_hint_ = false;
      bool aborted_ = false;
 +    std::atomic<bool> recording_{false};   // the microphone belongs to the recorder
-+    void StartRecording();
++    enum class Chime { kStart, kStop, kLoopOn, kLoopOff, kKeep, kProblem };
++    std::atomic<bool> looping_{false};          // the recorder runs as a loop
++    std::atomic<bool> loop_recording_{false};   // a recording inside the loop is running
++    int loop_recording_from_ = 0;               // where in the loop it began, in seconds
++    std::atomic<bool> loop_dark_{false};        // the screen was switched off to spare the battery
++    std::atomic<int64_t> loop_lit_until_{0};
++    int sounds_ = -1;                           // 0 off, 1 low, 2 high; -1: never set, play at the volume that is set
++    void PlayChime(Chime chime);
++    void StartRecording(bool loop = false);
 +    void StopRecording();
 +    void ApplyRecordingAudio();
 +    void UpdateBaktraqScreen();
@@ -418,6 +596,47 @@ index 1fa825e..ce0a280 100644
      bool assets_version_checked_ = false;
      bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
      bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+diff --git a/main/audio/audio_codec.h b/main/audio/audio_codec.h
+index a267dbb..1b6c71f 100644
+--- a/main/audio/audio_codec.h
++++ b/main/audio/audio_codec.h
+@@ -12,7 +12,7 @@
+ 
+ #include "board.h"
+ 
+-#define AUDIO_CODEC_DMA_DESC_NUM 6
++#define AUDIO_CODEC_DMA_DESC_NUM 12   // baktraq: room for the microphone while flash is being erased
+ #define AUDIO_CODEC_DMA_FRAME_NUM 240
+ 
+ // ESP-IDF 6 removed i2s_port_t and changed i2s_chan_config_t::id to an integer.
+diff --git a/main/boards/common/button.cc b/main/boards/common/button.cc
+index 9570a5f..cf18aef 100644
+--- a/main/boards/common/button.cc
++++ b/main/boards/common/button.cc
+@@ -110,16 +110,17 @@ void Button::OnMultipleClick(std::function<void()> callback, uint8_t click_count
+     if (button_handle_ == nullptr) {
+         return;
+     }
+-    on_multiple_click_ = callback;
++    // baktraq: one callback for each number of clicks (three and four are both in use), kept for good.
++    auto* stored = new std::function<void()>(std::move(callback));
+     button_event_args_t event_args = {
+         .multiple_clicks = {
+             .clicks = click_count
+         }
+     };
+     iot_button_register_cb(button_handle_, BUTTON_MULTIPLE_CLICK, &event_args, [](void* handle, void* usr_data) {
+-        Button* button = static_cast<Button*>(usr_data);
+-        if (button->on_multiple_click_) {
+-            button->on_multiple_click_();
++        auto* call = static_cast<std::function<void()>*>(usr_data);
++        if (*call) {
++            (*call)();
+         }
+-    }, this);
++    }, stored);
+ }
+\ No newline at end of file
 diff --git a/main/boards/common/wifi_board.cc b/main/boards/common/wifi_board.cc
 index 5b3721d..a89b30c 100644
 --- a/main/boards/common/wifi_board.cc
@@ -432,7 +651,7 @@ index 5b3721d..a89b30c 100644
      config.show_ota_config = true;
      config.show_sleep_config = true;
 diff --git a/main/boards/xorigin/aipi-lite/aipi-lite.cc b/main/boards/xorigin/aipi-lite/aipi-lite.cc
-index a257dfe..b226664 100644
+index a257dfe..ff8b176 100644
 --- a/main/boards/xorigin/aipi-lite/aipi-lite.cc
 +++ b/main/boards/xorigin/aipi-lite/aipi-lite.cc
 @@ -8,7 +8,11 @@
@@ -447,39 +666,48 @@ index a257dfe..b226664 100644
  #include "button.h"
  #include "codecs/es8311_audio_codec.h"
  #include "config.h"
-@@ -132,6 +136,8 @@ class AIPILite : public WifiBoard {
+@@ -132,31 +136,63 @@ class AIPILite : public WifiBoard {
      }
  
      void InitializeButtons() {
-+        // baktraq buttons on the side button: tap = talk (or a bookmark while recording),
-+        // hold = start or stop recording, double tap = volume, four quick taps = Wi-Fi set-up.
++        // baktraq buttons on the side button:
++        //   tap           status (or talk, when an assistant is set up); a bookmark while recording; "keep" in a loop
++        //   hold          start or stop recording; in a loop, a recording that keeps the minutes before it too
++        //   double tap    loop on or off
++        //   triple tap    play the last half minute
++        //   four taps     Wi-Fi set-up
          boot_button_.OnClick([this]() {
              power_save_timer_->WakeUp();
              auto& app = Application::GetInstance();
-@@ -139,21 +145,44 @@ class AIPILite : public WifiBoard {
-                 EnterWifiConfigMode();
+-            if (app.GetDeviceState() == kDeviceStateStarting) {
+-                EnterWifiConfigMode();
++            app.BaktraqWake();
++            app.BaktraqTap();
++        });
++
++        // A hold records, also while the gadget is still looking for Wi-Fi (the audio is then kept on it).
++        boot_button_.OnLongPress([this]() {
++            power_save_timer_->WakeUp();
++            auto& app = Application::GetInstance();
++            auto state = app.GetDeviceState();
++            app.BaktraqWake();
++            if (state == kDeviceStateWifiConfiguring) {
                  return;
              }
-+            if (app.IsRecording()) {
-+                app.MarkRecording();
-+                return;
-+            }
-             app.ToggleChatState();
+-            app.ToggleChatState();
++            app.ToggleRecording();
          });
  
 -        // 设置开机按钮的长按事件（直接进入配网模式）
-+        // A hold records, also while the gadget is still looking for Wi-Fi (the audio is then kept on it).
-         boot_button_.OnLongPress([this]() {
+-        boot_button_.OnLongPress([this]() {
 -            // 唤醒电源保存定时器
++        boot_button_.OnMultipleClick([this]() {
              power_save_timer_->WakeUp();
 -            // 获取应用程序实例
              auto& app = Application::GetInstance();
-+            auto state = app.GetDeviceState();
-+            if (state == kDeviceStateWifiConfiguring) {
-+                return;
-+            }
-+            app.ToggleRecording();
-+        });
++            app.BaktraqWake();
++            app.BaktraqReplay();
++        }, 3);
  
 -            // 进入配网模式
 +        boot_button_.OnMultipleClick([this]() {
@@ -494,19 +722,25 @@ index a257dfe..b226664 100644
              EnterWifiConfigMode();
 +        }, 4);
 +
++        // The volume is set from the phone now ("Gadget sounds").
 +        boot_button_.OnDoubleClick([this]() {
 +            power_save_timer_->WakeUp();
-+            auto codec = GetAudioCodec();
-+            int volume = codec->output_volume();
-+            int next = volume >= 100 ? 40 : volume >= 70 ? 100 : 70;
-+            codec->SetOutputVolume(next);
-+            const char* level = next == 100 ? "High" : next == 70 ? "Medium" : "Low";
-+            std::string text = std::string(Lang::Strings::VOLUME) + level;
-+            GetDisplay()->ShowNotification(text);
-+            BaktraqScreen::GetInstance().Toast(text.c_str(), 2000);
++            auto& app = Application::GetInstance();
++            app.BaktraqWake();
++            if (app.GetDeviceState() == kDeviceStateWifiConfiguring) {
++                return;
++            }
++            app.ToggleLoop();
          });
  
-         power_button_.OnClick([this]() { power_save_timer_->WakeUp(); });
+-        power_button_.OnClick([this]() { power_save_timer_->WakeUp(); });
++        power_button_.OnClick([this]() {
++            power_save_timer_->WakeUp();
++            Application::GetInstance().BaktraqWake();
++        });
+         power_button_.OnLongPress([this]() {
+             auto& app = Application::GetInstance();
+             if (app.GetDeviceState() != kDeviceStateStarting &&
 diff --git a/main/idf_component.yml b/main/idf_component.yml
 index 2e81510..ec8c535 100644
 --- a/main/idf_component.yml

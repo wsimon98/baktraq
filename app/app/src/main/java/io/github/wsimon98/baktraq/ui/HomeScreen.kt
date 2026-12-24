@@ -39,7 +39,6 @@ import io.github.wsimon98.baktraq.data.Engine
 import io.github.wsimon98.baktraq.data.LOOP_CHOICES
 import io.github.wsimon98.baktraq.data.Prefs
 import io.github.wsimon98.baktraq.data.loopLabel
-import io.github.wsimon98.baktraq.service.GadgetReceiver
 import io.github.wsimon98.baktraq.service.Recorder
 import io.github.wsimon98.baktraq.util.Fmt
 import kotlinx.coroutines.delay
@@ -56,7 +55,6 @@ fun HomeScreen(prefs: Prefs, micAsked: Int) {
     val p = Bk.colors
     val haptic = LocalHapticFeedback.current
     val st by Recorder.state.collectAsStateWithLifecycle()
-    val gadget by GadgetReceiver.state.collectAsStateWithLifecycle()
     var loop by remember { mutableIntStateOf(prefs.loopMinutes) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(st.recording) { while (st.recording) { now = System.currentTimeMillis(); delay(500) } }
@@ -89,14 +87,7 @@ fun HomeScreen(prefs: Prefs, micAsked: Int) {
             Text("baktraq", color = p.ink, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
         }
 
-        gadget.recordings.maxByOrNull { it.seconds }?.let { live ->
-            Spacer(Modifier.height(10.dp))
-            Column(Modifier.fillMaxWidth().card(p).padding(12.dp)) {
-                SectionLabel(if (live.madeEarlier) "Receiving a recording made earlier" else "Gadget is recording")
-                Text("Time ${Fmt.dur(live.seconds * 1000L)}  ·  Bookmarks ${live.bookmarks}",
-                    color = p.ink, fontSize = 14.sp)
-            }
-        }
+        LiveGadgetCard(Modifier.heightIn(max = 250.dp).verticalScroll(rememberScrollState()))
 
         if (!mic.granted && !st.recording) {
             Spacer(Modifier.height(16.dp))

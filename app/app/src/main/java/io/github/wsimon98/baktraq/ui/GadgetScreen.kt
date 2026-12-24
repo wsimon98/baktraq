@@ -100,6 +100,7 @@ fun GadgetScreen(prefs: Prefs, go: (Screen) -> Unit) {
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 12.dp).verticalScroll(rememberScrollState())) {
         ScreenTitle("Gadget")
+        LiveGadgetCard()
         ReceiveOnPhoneCard(prefs, receiverOn, notify, ::setReceiverOn)
         Spacer(Modifier.height(16.dp))
         if (hasServer) {
@@ -246,7 +247,7 @@ private fun WifiSetupSection(prefs: Prefs, enableReceiver: () -> Unit) {
             }
             override fun onUnavailable() {
                 callback = null; net = null; phase = Phase.IDLE
-                note = "Could not join the gadget's hotspot. Is the gadget in set-up mode?" +
+                note = "No gadget found. It only shows up after four quick taps on its side button." +
                     if (refused) " Without ${Perms.nearbyName} permission the phone may not see it: allow it in the phone's settings and try again." else ""
             }
             override fun onLost(network: Network) {
@@ -270,11 +271,11 @@ private fun WifiSetupSection(prefs: Prefs, enableReceiver: () -> Unit) {
 
     SectionLabel("Put the gadget on a Wi-Fi network")
     Spacer(Modifier.height(6.dp))
-    Text("Press the gadget's side button 4 times quickly, or once while it is still starting up. Its screen shows the hotspot name.",
+    Text("On the gadget, tap the side button four times quickly first. It then opens its own set-up network.",
         color = p.text2, fontSize = 14.sp, lineHeight = 20.sp)
     Spacer(Modifier.height(10.dp))
     when (phase) {
-        Phase.IDLE -> Pill("Connect to the gadget", style = PillStyle.Primary) {
+        Phase.IDLE -> Pill("Set up gadget Wi-Fi", style = PillStyle.Primary) {
             when {
                 nearby.granted -> { refused = false; connect() }
                 nearby.blocked -> { refused = true; connect("${Perms.nearbyName} is not allowed, so the phone may not find the gadget. Trying anyway.") }

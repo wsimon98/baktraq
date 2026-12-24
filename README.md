@@ -13,6 +13,10 @@ Press a button on the gadget and it records the meeting or conversation you are 
 
 The phone app is also called **baktraq**. It sets the gadget up, keeps it connected when you are away from home, and is a full recorder on its own, so you do not need the gadget to start.
 
+The gadget can also **loop**: it listens until you switch it off, and afterwards you keep the minutes that mattered with one tap. While it listens, the phone shows what is being said.
+
+**Before you record people, tell them, and get their consent where the law asks for it.** That is on you, not on the gadget.
+
 ## The pieces
 
 | Piece | What it does |
@@ -40,4 +44,4 @@ The phone app is also called **baktraq**. It sets the gadget up, keeps it connec
 
 ## Status
 
-Early, but real: on 24 December 2026 one gadget was flashed with this firmware and recorded to both the server and the phone app, found the phone by itself, and kept recordings on its own storage whenever the receiver was out of reach, handing them over later. A lot is still untried (each folder's README says exactly what), there are no ready-made downloads yet, so today you build the firmware and the app yourself, and some pages under `docs/` still describe the plan.
+Early, but real: on 24 December 2026 one gadget was flashed with this firmware and recorded to both the server and the phone app, found the phone by itself, and kept recordings on its own storage whenever the receiver was out of reach, handing them over later. The same day it got loop mode, which works from the test console against the server and the phone app but has not been used by hand yet. A lot is still untried (each folder's README says exactly what), there are no ready-made downloads yet, so today you build the firmware and the app yourself, and some pages under `docs/` still describe the plan.

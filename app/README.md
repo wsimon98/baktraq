@@ -15,6 +15,10 @@ An Android app: a recorder in its own right, and the companion for the gadget. A
 | Gadget screen: status, the gadget's recordings | written, not tried with a gadget |
 | Wi-Fi set-up for the gadget, which also tells it where to send: this phone (found by itself), another receiver, or leave as it is | written, not tried with a gadget |
 | A "gadget is recording" card with the running time while audio comes in | written, with a test; not looked at on a phone |
+| The gadget's loop: a rolling window on the phone (30 minutes to 24 hours, or everything; 4 hours unless you change it), "Keep last 5 / 15 / 30 min" and "Wipe loop" | pieces arrive and a tap on the gadget becomes a recording in the library, with a real gadget. The card and its buttons are written, not looked at on a phone |
+| Live captions of what the gadget hears, on that card (needs the on-phone model) | the decoder and the recogniser start and run with a real gadget; nobody has read the captions on the screen yet. They are for looking at and are not stored |
+| "Gadget sounds" (off, low, high) and how many minutes a keep reaches back, in Settings | the gadget receives and stores both |
+| One screen about consent the first time the app is opened | written, not looked at on a phone |
 | Receiving straight from the gadget, with no server ("Receive on this phone") | works with a real gadget: recordings sent live, recordings the gadget had kept while the phone was out of reach, and one cut short by a gadget restart all arrived whole, with bookmarks and the right start time. Its own tests pass. The switch was turned on through the settings file, not by tapping |
 | Announcing itself on the local network so the gadget needs no address | works: a real gadget found the phone on a home Wi-Fi. Not tried with the phone's screen off for a long time, or after a phone restart |
 | Choosing who transcribes the gadget's recordings, this phone or your server, and picking them up from the server | written, with tests; not tried against a real server from a phone |
@@ -60,7 +64,11 @@ Then tell the gadget, one of two ways:
 - **From the app:** run the gadget's Wi-Fi set-up on the Gadget screen and leave "This phone" chosen. The app gives the gadget its key and tells it to find the phone by itself.
 - **Over USB:** in the [flasher's](../flasher/#wi-fi-and-receiver-settings-over-usb) settings file put `receiver = "auto"` and the key.
 
+The "Set up gadget Wi-Fi" button only finds the gadget after four quick taps on its side button: that is what makes the gadget open its own set-up network. A gadget that is already on your Wi-Fi does not need it.
+
 From then on, whatever the gadget records goes straight into the app's library while both are on the same Wi-Fi, or while the gadget is on the phone's own hotspot. When the phone is out of reach the gadget keeps the recording and hands it over later. See [how the gadget does that](../firmware/README.md#when-the-receiver-is-out-of-reach).
+
+A loop from the gadget does not fill the library. It goes into a rolling window that forgets what is older than the loop length you set. What you keep, with a tap on the gadget or a button on the card, becomes an ordinary recording and is transcribed like one. A keep made on the card with no gadget looping takes what the window still holds.
 
 - The phone keeps a notification up while it is listening. That is what keeps Android from stopping it.
 - The gadget finds the phone through a small announcement the app makes on the local network (the service `_baktraq._tcp`). Some guest and office networks block that; then give the gadget one of the addresses the app shows instead.

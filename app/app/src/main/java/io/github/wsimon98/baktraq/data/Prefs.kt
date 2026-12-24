@@ -121,6 +121,22 @@ class Prefs(ctx: Context) {
 
     // ---- Receive on this phone (the gadget sends straight to the phone; off by default)
 
+    var consentShown: Boolean
+        get() = sp.getBoolean("consent_shown", false)
+        set(v) = sp.edit().putBoolean("consent_shown", v).apply()
+
+    var loopWindowMinutes: Int
+        get() = sp.getInt("loop_window", 240)
+        set(v) = sp.edit().putInt("loop_window", v).apply()
+
+    var keepMinutes: Int
+        get() = sp.getInt("loop_keep", 5)
+        set(v) = sp.edit().putInt("loop_keep", v).apply()
+
+    var gadgetSounds: String
+        get() = sp.getString("gadget_sounds", "low") ?: "low"
+        set(v) = sp.edit().putString("gadget_sounds", v).apply()
+
     var receiverOn: Boolean
         get() = sp.getBoolean("rx_on", false)
         set(v) = sp.edit().putBoolean("rx_on", v).apply()

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from aiohttp import ClientSession, FormData, WSServerHandshakeError, web
@@ -408,6 +409,39 @@ to = "me@example.com"
         await self.send(rid, 0, 100)
         fresh = bs.Receiver(self.cfg)
         self.assertEqual(fresh.held, {rid: 100})
+
+    async def test_a_loop_is_cut_into_pieces_and_never_processed(self):
+        await self.start(server_extra="loop_hours = 1")
+        loop_folder = self.folder.parent / "loop"
+        with mock.patch.object(bs, "LOOP_PIECE_SECONDS", 3):        # 50 packets of 60 ms
+            async with self.ws() as ws:
+                await ws.send_json({"type": "start", "id": "aabbccdd00ee", "sample_rate": 16000, "frame_ms": 60, "from": 0, "loop": True})
+                self.assertEqual((await reply(ws))["packets"], 0)
+                for n in range(120):
+                    if n == 10:
+                        await ws.send_json({"type": "mark"})
+                    if n == 60:
+                        await ws.send_json({"type": "mark", "kind": "begin"})
+                    await ws.send_bytes(bytes([0x58]) + struct.pack("<IB", n, 0) + b"\x00" * 15)
+                await ws.send_json({"type": "stop"})
+                self.assertEqual((await reply(ws))["type"], "saved")
+        metas = sorted((json.loads(p.read_text()) for p in loop_folder.glob("*.json")), key=lambda m: m["from"])
+        self.assertEqual([(m["from"], m["packets"]) for m in metas], [(0, 50), (50, 50), (100, 20)])
+        self.assertEqual([m["loop_marks"] for m in metas], [[{"at": 0, "kind": "keep"}], [{"at": 0, "kind": "begin"}], []])
+        self.assertTrue(all(m["status"] == "loop" for m in metas))
+        self.assertEqual(list(self.folder.glob("*.ogg")), [])     # nothing became a recording
+        await asyncio.sleep(0.5)
+        self.assertEqual(self.heard, [])
+        # a later stretch of the same loop carries on from what is held, and old pieces leave after loop_hours
+        hello, _ = await self.send("aabbccdd00ee", 120, 10, loop=True)
+        self.assertEqual(hello["packets"], 120)
+        oldest = min(loop_folder.glob("*.ogg"), key=lambda p: p.stat().st_mtime)
+        old = time.time() - 2 * 3600
+        os.utime(oldest, (old, old))
+        await self.server.app[bs.RECEIVER].tidy()
+        self.assertFalse(oldest.exists())
+        self.assertFalse(oldest.with_suffix(".json").exists())
+        self.assertEqual(len(list(loop_folder.glob("*.ogg"))), 3)
 
     async def test_says_what_it_holds_while_audio_comes_in(self):
         await self.start(transcribe=False)
