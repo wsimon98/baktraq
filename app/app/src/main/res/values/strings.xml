@@ -1,0 +1,4 @@
+<resources>
+    <string name="widget_desc">One tap to start or stop. Pick the loop length when placing it.</string>
+    <string name="widget_toggle">Start or stop recording</string>
+</resources>

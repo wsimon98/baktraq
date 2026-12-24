@@ -1,0 +1,13 @@
+<resources>
+    <!-- Launcher icon: dark b on white in light mode; values-night swaps them. The dot never changes. -->
+    <color name="ic_bg">#FFFFFF</color>
+    <color name="ic_b">#050B1F</color>
+    <color name="ic_ring">#FFFFFF</color>
+    <color name="ic_dot">#FF5148</color>
+
+    <!-- App colours (light). values-night has the dark ones. Compose code takes its colours from ui/Theme.kt. -->
+    <color name="bk_bg">#FFFFFF</color>
+    <color name="bk_ink">#050B1F</color>
+    <color name="bk_on_ink">#FFFFFF</color>
+    <color name="bk_red">#FF5148</color>
+</resources>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The logo mark: stem and bowl in ink, ring in the background colour, red dot. Colours follow light / dark. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="22dp" android:height="28dp" android:viewportWidth="44" android:viewportHeight="56">
+    <group android:translateX="-32" android:translateY="-26">
+        <path android:fillColor="@color/bk_ink" android:pathData="M35.98,61.96V33.5a5.474,5.474 0 0 1 10.948,0V50z" />
+        <path android:fillColor="@color/bk_ink" android:pathData="M35.98,61.956a18.02,18.02 0 1 1 36.04,0a18.02,18.02 0 1 1 -36.04,0z" />
+        <path android:fillColor="@color/bk_bg" android:pathData="M45.772,61.752a8.024,8.024 0 1 1 16.048,0a8.024,8.024 0 1 1 -16.048,0z" />
+        <path android:fillColor="@color/bk_red" android:pathData="M49.308,61.684a4.488,4.488 0 1 1 8.976,0a4.488,4.488 0 1 1 -8.976,0z" />
+    </group>
+</vector>

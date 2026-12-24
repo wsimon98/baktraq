@@ -9,8 +9,9 @@ Nothing here is promised by a date. It is the order things are being built in.
 - [x] Server side: receive a recording from the gadget, transcribe it, write a title and summary
 - [x] Transcript delivered as a PDF to an e-ink notebook
 - [ ] Gadget firmware: record button, bookmarks, bridging a dropped connection
-- [ ] App: gadget status, Wi-Fi set-up, trust-this-network, the gadget's recordings
-- [ ] App: send phone recordings to your own server
+- [x] App: gadget status, Wi-Fi set-up, the gadget's recordings. In [app/](../app/); builds, not yet tried on a phone
+- [x] App: send phone recordings to your own server. Same state
+- [ ] App: trust-this-network for a server reached from away
 
 ## Next: make it work for anyone
 
@@ -20,7 +21,10 @@ Nothing here is promised by a date. It is the order things are being built in.
 - [x] A flashing tool for Windows and Linux: [flasher/](../flasher/). Written and its checks tested; not yet tried on a real gadget
 - [ ] Ready-made firmware files to flash with it
 - [x] A small self-hosted server: [server/](../server/). Built and tested with a pretend gadget; not yet with a real one or a real speech-to-text service
-- [ ] First public release of the app
+- [x] The app's source in this repository, in the logo's colours with light and dark mode: [app/](../app/). Builds; not yet tried on a phone
+- [x] Server: let the phone do the transcribing, with a switch. Tested with a pretend phone
+- [ ] App: the phone-or-server switch, and picking up the gadget's recordings to transcribe on the phone
+- [ ] First public release of the app (a signed build to install)
 
 ## Later
 

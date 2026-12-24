@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Your server and the gadget's set-up hotspot speak plain http://
+     on private addresses the user can edit in Settings, so cleartext cannot be limited to fixed hosts. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

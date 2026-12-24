@@ -1,0 +1,16 @@
+<resources>
+    <!-- Light: white window and bars with dark bar icons. values-night/themes.xml has the dark version. -->
+    <style name="Theme.Baktraq" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/bk_bg</item>
+        <item name="android:statusBarColor">@color/bk_bg</item>
+        <item name="android:navigationBarColor">@color/bk_bg</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+    </style>
+    <style name="Theme.Baktraq.Invisible" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowNoDisplay">false</item>
+    </style>
+</resources>

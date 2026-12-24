@@ -1,0 +1,12 @@
+<resources>
+    <!-- Dark: deep navy window and bars with light bar icons. -->
+    <style name="Theme.Baktraq" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/bk_bg</item>
+        <item name="android:statusBarColor">@color/bk_bg</item>
+        <item name="android:navigationBarColor">@color/bk_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+    </style>
+</resources>

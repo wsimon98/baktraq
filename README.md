@@ -32,8 +32,9 @@ The phone app is also called **baktraq**. It sets the gadget up, keeps it connec
 
 | Folder | What | State |
 |---|---|---|
+| [app/](app/) | The Android app | builds; not yet tried on a phone |
 | [flasher/](flasher/) | Puts firmware on the gadget, on Windows or Linux | written; not yet tried on a real gadget |
-| [server/](server/) | The self-hosted receiver | built; tested with a pretend gadget |
+| [server/](server/) | The self-hosted receiver | built; tested with a pretend gadget and a pretend phone |
 | [firmware/](firmware/) | The gadget firmware | plan only; source comes later |
 | [branding/](branding/) | Icon and logo | |
 
