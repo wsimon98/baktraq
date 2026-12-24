@@ -36,6 +36,7 @@ import io.github.wsimon98.baktraq.data.Actions
 import io.github.wsimon98.baktraq.data.Prefs
 import io.github.wsimon98.baktraq.data.Recording
 import io.github.wsimon98.baktraq.data.RecordingStore
+import io.github.wsimon98.baktraq.gadget.GadgetImport
 import io.github.wsimon98.baktraq.server.SendState
 import io.github.wsimon98.baktraq.server.ServerApi
 import io.github.wsimon98.baktraq.server.ServerSend
@@ -74,7 +75,7 @@ fun DetailScreen(id: String, prefs: Prefs, back: () -> Unit) {
 
     // ---- player
     val player = remember {
-        MediaPlayer().apply { runCatching { setDataSource(RecordingStore.audioFile(id).path); prepare() } }
+        MediaPlayer().apply { runCatching { setDataSource(RecordingStore.playableFile(id).path); prepare() } }
     }
     DisposableEffect(Unit) { onDispose { player.release() } }
     var playing by remember { mutableStateOf(false) }
@@ -97,7 +98,20 @@ fun DetailScreen(id: String, prefs: Prefs, back: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 14.dp)) {
         TopBar("Recording", back)
         Text(r.title, color = p.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-        Text(Fmt.dur(r.durationMs) + if (r.bookmarks.isNotEmpty()) "  ·  ★ ${r.bookmarks.size}" else "", color = p.text2, fontSize = 13.sp)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(Fmt.dur(r.durationMs) + if (r.bookmarks.isNotEmpty()) "  ·  ★ ${r.bookmarks.size}" else "", color = p.text2, fontSize = 13.sp)
+            if (r.fromGadget) GadgetTag()
+        }
+        r.problem?.let { problem ->
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("$problem. The received file is kept.", color = p.redText, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                Pill("Try again", enabled = busy == null) {
+                    busy = "Opening…"
+                    scope.launch { msg = withContext(Dispatchers.IO) { GadgetImport.retry(id) }; busy = null }
+                }
+            }
+        }
 
         Spacer(Modifier.height(14.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {

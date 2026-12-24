@@ -1,0 +1,16 @@
+# Settings written to the gadget over USB. Copy this file, fill it in, and keep your copy private:
+# it holds your Wi-Fi password. Leave a line empty (or out) to skip it.
+
+wifi_name = ""          # your Wi-Fi network (2.4 GHz)
+wifi_password = ""      # empty for an open network
+
+# A second network the gadget may also use, for example your phone's hotspot when you are out.
+wifi2_name = ""
+wifi2_password = ""
+
+# Where the gadget sends recordings: the address the baktraq app shows under "Receive on this phone",
+# or your own server, for example "ws://192.168.1.50:8750/record/".
+receiver = ""
+key = ""                # this gadget's key, from the app or from your server's config
+
+# volume = 70           # 1 to 100

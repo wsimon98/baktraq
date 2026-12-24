@@ -1,0 +1,456 @@
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index ebc118a..7345f84 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -36,6 +36,8 @@ set(SOURCES "audio/audio_codec.cc"
+             "mcp_server.cc"
+             "system_info.cc"
+             "application.cc"
++            "baktraq_recorder.cc"
++            "baktraq_test_console.cc"
+             "ota.cc"
+             "settings.cc"
+             "device_state_machine.cc"
+diff --git a/main/Kconfig.projbuild b/main/Kconfig.projbuild
+index cee61b1..812cde0 100644
+--- a/main/Kconfig.projbuild
++++ b/main/Kconfig.projbuild
+@@ -1,5 +1,12 @@
+ menu "Xiaozhi Assistant"
+ 
++config BAKTRAQ_TEST_CONSOLE
++    bool "baktraq: test commands over USB serial"
++    default n
++    help
++        For bench testing only. Letters sent to the USB serial port drive the recorder:
++        r starts or stops a recording, m drops a bookmark, s prints the state.
++
+ config OTA_URL
+     string "Default OTA URL"
+     default "https://api.tenclass.net/xiaozhi/ota/"
+diff --git a/main/application.cc b/main/application.cc
+index e1f0719..87068fb 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -1,4 +1,5 @@
+ #include "application.h"
++#include "baktraq_recorder.h"
+ #include "assets.h"
+ #include "assets/lang_config.h"
+ #include "audio_codec.h"
+@@ -249,6 +250,10 @@ void Application::Run() {
+ 
+         if (bits & MAIN_EVENT_SEND_AUDIO) {
+             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
++                if (recording_) {
++                    BaktraqRecorder::GetInstance().Push(std::move(packet));
++                    continue;
++                }
+                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
+                     // Drop the remaining packets. Leaving them in the queue would
+                     // stall the Opus codec task (it waits for queue space), which in
+@@ -285,6 +290,12 @@ void Application::Run() {
+             clock_ticks_++;
+             auto display = Board::GetInstance().GetDisplay();
+             display->UpdateStatusBar();
++            if (recording_) {
++                int seconds = BaktraqRecorder::GetInstance().Seconds();
++                char text[24];
++                snprintf(text, sizeof(text), "REC %d:%02d", seconds / 60, seconds % 60);
++                display->SetStatus(text);
++            }
+ 
+             // Print debug info every 10 seconds
+             if (clock_ticks_ % 10 == 0) {
+@@ -470,6 +481,12 @@ void Application::CheckNewVersion() {
+     int retry_delay = 10;  // Initial retry delay in seconds
+ 
+     auto& board = Board::GetInstance();
++    if (!ota_->HasCheckVersionUrl()) {
++        // baktraq: no assistant server is set, so nobody is asked about versions or activation.
++        ESP_LOGI(TAG, "No assistant server set, skipping the version check");
++        ota_->MarkCurrentVersionValid();
++        return;
++    }
+     while (true) {
+         auto display = board.GetDisplay();
+         display->SetStatus(Lang::Strings::CHECKING_NEW_VERSION);
+@@ -564,9 +581,13 @@ void Application::InitializeProtocol() {
+         protocol_ = std::make_unique<MqttProtocol>();
+     } else if (ota_->HasWebsocketConfig()) {
+         protocol_ = std::make_unique<WebsocketProtocol>();
+-    } else {
++    } else if (ota_->HasCheckVersionUrl()) {
+         ESP_LOGW(TAG, "No protocol specified in the OTA config, using MQTT");
+         protocol_ = std::make_unique<MqttProtocol>();
++    } else {
++        // baktraq: recorder only. The talk button says so (HandleToggleChatEvent).
++        ESP_LOGI(TAG, "No assistant server set: recorder only");
++        return;
+     }
+ 
+     protocol_->OnConnected([this]() { DismissAlert(); });
+@@ -593,7 +614,7 @@ void Application::InitializeProtocol() {
+     });
+ 
+     protocol_->OnAudioChannelClosed([this, &board]() {
+-        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
++        board.SetPowerSaveLevel(recording_ ? PowerSaveLevel::BALANCED : PowerSaveLevel::LOW_POWER);
+         Schedule([this]() {
+             auto display = Board::GetInstance().GetDisplay();
+             display->SetChatMessage("system", "");
+@@ -802,7 +823,109 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
+ 
+ void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
+ 
++// ---------------- baktraq recorder ----------------
++
++void Application::ToggleRecording() {
++    Schedule([this]() {
++        if (recording_) {
++            StopRecording();
++        } else {
++            StartRecording();
++        }
++    });
++}
++
++void Application::MarkRecording() {
++    Schedule([this]() {
++        if (!recording_) {
++            return;
++        }
++        auto& recorder = BaktraqRecorder::GetInstance();
++        recorder.Mark();
++        int seconds = recorder.Seconds();
++        char text[32];
++        snprintf(text, sizeof(text), "Bookmark %d:%02d", seconds / 60, seconds % 60);
++        Board::GetInstance().GetDisplay()->ShowNotification(text, 2000);
++    });
++}
++
++void Application::ApplyRecordingAudio() {
++    audio_service_.EnableWakeWordDetection(false);
++    if (!audio_service_.IsAudioProcessorRunning()) {
++        audio_service_.EnableVoiceProcessing(true);
++    }
++    Board::GetInstance().GetDisplay()->SetStatus("REC 0:00");
++}
++
++void Application::StartRecording() {
++    auto& board = Board::GetInstance();
++    auto display = board.GetDisplay();
++    auto& recorder = BaktraqRecorder::GetInstance();
++    auto state = GetDeviceState();
++    if (recorder.IsActive()) {
++        display->ShowNotification("Still saving the last one", 3000);
++        return;
++    }
++    if (state != kDeviceStateIdle && state != kDeviceStateListening && state != kDeviceStateSpeaking) {
++        display->ShowNotification("Can't record right now", 3000);
++        return;
++    }
++    if (!recorder.Start()) {
++        display->ShowNotification(BaktraqRecorder::HasReceiver() ? "Recorder not ready" : "No receiver set. Open Wi-Fi set-up.", 4000);
++        return;
++    }
++    recording_ = true;
++    last_error_message_.clear();
++    board.SetPowerSaveLevel(PowerSaveLevel::BALANCED);
++    if (state != kDeviceStateIdle) {
++        // End the chat first; the idle handler then hands the microphone to the recorder.
++        if (state == kDeviceStateSpeaking) {
++            AbortSpeaking(kAbortReasonNone);
++        }
++        if (protocol_) {
++            protocol_->CloseAudioChannel();
++        }
++        SetDeviceState(kDeviceStateIdle);
++    } else {
++        ApplyRecordingAudio();
++    }
++    display->ShowNotification("Recording", 2000);
++}
++
++void Application::StopRecording() {
++    auto& recorder = BaktraqRecorder::GetInstance();
++    while (auto packet = audio_service_.PopPacketFromSendQueue()) {
++        recorder.Push(std::move(packet));
++    }
++    recording_ = false;
++    recorder.Stop();
++    if (GetDeviceState() == kDeviceStateIdle) {
++        audio_service_.EnableVoiceProcessing(false);
++        audio_service_.EnableWakeWordDetection(true);
++    }
++    auto display = Board::GetInstance().GetDisplay();
++    display->SetStatus("Saving...");
++}
++
++void Application::OnRecordingFinished(const std::string& message, bool saved) {
++    auto& board = Board::GetInstance();
++    auto display = board.GetDisplay();
++    if (!recording_) {
++        if (protocol_ == nullptr || !protocol_->IsAudioChannelOpened()) {
++            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
++        }
++        if (GetDeviceState() == kDeviceStateIdle) {
++            display->SetStatus(Lang::Strings::STANDBY);
++        }
++    }
++    display->ShowNotification(message.c_str(), 5000);
++    audio_service_.PlaySound(saved ? Lang::Sounds::OGG_SUCCESS : Lang::Sounds::OGG_EXCLAMATION);
++}
++
+ void Application::HandleToggleChatEvent() {
++    if (recording_) {
++        return;   // no chat while the recorder has the microphone
++    }
+     auto state = GetDeviceState();
+ 
+     if (state == kDeviceStateNotifying) {
+@@ -814,8 +937,7 @@ void Application::HandleToggleChatEvent() {
+         SetDeviceState(kDeviceStateIdle);
+         return;
+     } else if (state == kDeviceStateWifiConfiguring) {
+-        audio_service_.EnableAudioTesting(true);
+-        SetDeviceState(kDeviceStateAudioTesting);
++        // No mic/speaker recording test in Wi-Fi set-up mode.
+         return;
+     } else if (state == kDeviceStateAudioTesting) {
+         audio_service_.EnableAudioTesting(false);
+@@ -824,7 +946,10 @@ void Application::HandleToggleChatEvent() {
+     }
+ 
+     if (!protocol_) {
+-        ESP_LOGE(TAG, "Protocol not initialized");
++        ESP_LOGW(TAG, "No assistant server set");
++        if (GetDeviceState() == kDeviceStateIdle) {
++            Board::GetInstance().GetDisplay()->ShowNotification("No assistant set up. Hold to record.", 3000);
++        }
+         return;
+     }
+ 
+@@ -878,8 +1003,7 @@ void Application::HandleStartListeningEvent() {
+         SetDeviceState(kDeviceStateIdle);
+         return;
+     } else if (state == kDeviceStateWifiConfiguring) {
+-        audio_service_.EnableAudioTesting(true);
+-        SetDeviceState(kDeviceStateAudioTesting);
++        // No mic/speaker recording test in Wi-Fi set-up mode.
+         return;
+     }
+ 
+@@ -920,7 +1044,7 @@ void Application::HandleStopListeningEvent() {
+ }
+ 
+ void Application::HandleWakeWordDetectedEvent() {
+-    if (!protocol_) {
++    if (!protocol_ || recording_) {
+         return;
+     }
+ 
+@@ -1035,6 +1159,13 @@ void Application::HandleStateChangedEvent() {
+             // Keep a just-raised network error visible. SetDeviceState(idle)
+             // queues STATE_CHANGED after Alert(), and the idle handler would
+             // otherwise wipe the status, emotion, and chat message.
++            if (recording_) {
++                // A chat was cut short to start recording; the recorder keeps the microphone.
++                display->SetChatMessage("system", "");
++                display->SetEmotion("neutral");
++                ApplyRecordingAudio();
++                break;
++            }
+             if (last_error_message_.empty()) {
+                 display->SetStatus(Lang::Strings::STANDBY);
+                 display->ClearChatMessages();  // Clear messages first
+@@ -1395,6 +1526,10 @@ bool Application::CanEnterSleepMode() {
+         return false;
+     }
+ 
++    if (recording_ || BaktraqRecorder::GetInstance().IsActive()) {
++        return false;
++    }
++
+     if (protocol_ && protocol_->IsAudioChannelOpened()) {
+         return false;
+     }
+diff --git a/main/application.h b/main/application.h
+index 1fa825e..45f9c12 100644
+--- a/main/application.h
++++ b/main/application.h
+@@ -1,6 +1,7 @@
+ #ifndef _APPLICATION_H_
+ #define _APPLICATION_H_
+ 
++#include <atomic>
+ #include <freertos/FreeRTOS.h>
+ #include <freertos/event_groups.h>
+ #include <freertos/task.h>
+@@ -118,6 +119,12 @@ public:
+     AecMode GetAecMode() const { return aec_mode_; }
+     void PlaySound(const std::string_view& sound);
+     AudioService& GetAudioService() { return audio_service_; }
++
++    // baktraq recorder (see baktraq_recorder.h). Safe to call from any task.
++    void ToggleRecording();
++    void MarkRecording();
++    bool IsRecording() const { return recording_; }
++    void OnRecordingFinished(const std::string& message, bool saved);   // main task only
+     
+     /**
+      * Reset protocol resources (thread-safe)
+@@ -152,6 +159,10 @@ private:
+     bool startup_completed_ = false;
+     bool pending_startup_wake_word_hint_ = false;
+     bool aborted_ = false;
++    std::atomic<bool> recording_{false};   // the microphone belongs to the recorder
++    void StartRecording();
++    void StopRecording();
++    void ApplyRecordingAudio();
+     bool assets_version_checked_ = false;
+     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
+     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+diff --git a/main/boards/common/wifi_board.cc b/main/boards/common/wifi_board.cc
+index 5b3721d..a89b30c 100644
+--- a/main/boards/common/wifi_board.cc
++++ b/main/boards/common/wifi_board.cc
+@@ -54,7 +54,7 @@ void WifiBoard::StartNetwork() {
+ 
+     // Initialize WiFi manager
+     WifiManagerConfig config;
+-    config.ssid_prefix = "Xiaozhi";
++    config.ssid_prefix = "baktraq";
+     config.language = Lang::CODE;
+     config.show_ota_config = true;
+     config.show_sleep_config = true;
+diff --git a/main/boards/xorigin/aipi-lite/aipi-lite.cc b/main/boards/xorigin/aipi-lite/aipi-lite.cc
+index a257dfe..11cc7bc 100644
+--- a/main/boards/xorigin/aipi-lite/aipi-lite.cc
++++ b/main/boards/xorigin/aipi-lite/aipi-lite.cc
+@@ -8,7 +8,10 @@
+ #include <esp_log.h>
+ #include <esp_sleep.h>
+ 
++#include <string>
++
+ #include "application.h"
++#include "assets/lang_config.h"
+ #include "button.h"
+ #include "codecs/es8311_audio_codec.h"
+ #include "config.h"
+@@ -132,6 +135,8 @@ class AIPILite : public WifiBoard {
+     }
+ 
+     void InitializeButtons() {
++        // baktraq buttons on the side button: tap = talk (or a bookmark while recording),
++        // hold = start or stop recording, double tap = volume, four quick taps = Wi-Fi set-up.
+         boot_button_.OnClick([this]() {
+             power_save_timer_->WakeUp();
+             auto& app = Application::GetInstance();
+@@ -139,21 +144,47 @@ class AIPILite : public WifiBoard {
+                 EnterWifiConfigMode();
+                 return;
+             }
++            if (app.IsRecording()) {
++                app.MarkRecording();
++                return;
++            }
+             app.ToggleChatState();
+         });
+ 
+-        // 设置开机按钮的长按事件（直接进入配网模式）
++        // While the gadget is still starting up (no network yet) a hold opens Wi-Fi set-up.
+         boot_button_.OnLongPress([this]() {
+-            // 唤醒电源保存定时器
+             power_save_timer_->WakeUp();
+-            // 获取应用程序实例
+             auto& app = Application::GetInstance();
++            auto state = app.GetDeviceState();
++            if (state == kDeviceStateStarting) {
++                app.SetDeviceState(kDeviceStateWifiConfiguring);
++                EnterWifiConfigMode();
++                return;
++            }
++            if (state == kDeviceStateWifiConfiguring) {
++                return;
++            }
++            app.ToggleRecording();
++        });
+ 
+-            // 进入配网模式
++        boot_button_.OnMultipleClick([this]() {
++            power_save_timer_->WakeUp();
++            auto& app = Application::GetInstance();
++            if (app.IsRecording()) {
++                return;
++            }
+             app.SetDeviceState(kDeviceStateWifiConfiguring);
+-
+-            // 重置WiFi配置以确保进入配网模式
+             EnterWifiConfigMode();
++        }, 4);
++
++        boot_button_.OnDoubleClick([this]() {
++            power_save_timer_->WakeUp();
++            auto codec = GetAudioCodec();
++            int volume = codec->output_volume();
++            int next = volume >= 100 ? 40 : volume >= 70 ? 100 : 70;
++            codec->SetOutputVolume(next);
++            const char* level = next == 100 ? "High" : next == 70 ? "Medium" : "Low";
++            GetDisplay()->ShowNotification(std::string(Lang::Strings::VOLUME) + level);
+         });
+ 
+         power_button_.OnClick([this]() { power_save_timer_->WakeUp(); });
+diff --git a/main/idf_component.yml b/main/idf_component.yml
+index 2e81510..f2010db 100644
+--- a/main/idf_component.yml
++++ b/main/idf_component.yml
+@@ -24,7 +24,10 @@ dependencies:
+   waveshare/custom_io_expander_ch32v003: ^2.0.0
+   espressif/esp_lcd_panel_io_additions: ^1.0.1~1
+   78/esp_lcd_nv3023: ==1.0.1
+-  78/esp-wifi-connect: ~3.3.1
++  78/esp-wifi-connect:
++    version: ~3.3.1
++    # baktraq: local copy adds the receiver address and key to the set-up page (see baktraq-components/).
++    override_path: ../baktraq-components/esp-wifi-connect
+   # Stay below the P4 rev>=3.0 CMake gate until rev-1.x boards are retired.
+   espressif/esp_audio_effects: ~1.3.0
+   espressif/esp_audio_codec: ~2.5.0
+diff --git a/main/main.cc b/main/main.cc
+index f7e8bc3..eff1cc7 100755
+--- a/main/main.cc
++++ b/main/main.cc
+@@ -11,6 +11,10 @@
+ 
+ #define TAG "main"
+ 
++#if CONFIG_BAKTRAQ_TEST_CONSOLE
++void StartBaktraqTestConsole();
++#endif
++
+ extern "C" void app_main(void)
+ {
+     // Initialize NVS flash for WiFi configuration
+@@ -25,5 +29,8 @@ extern "C" void app_main(void)
+     // Initialize and run the application
+     auto& app = Application::GetInstance();
+     app.Initialize();
++#if CONFIG_BAKTRAQ_TEST_CONSOLE
++    StartBaktraqTestConsole();
++#endif
+     app.Run();  // This function runs the main event loop and never returns
+ }
+diff --git a/main/ota.h b/main/ota.h
+index eda3fd7..253b5d1 100644
+--- a/main/ota.h
++++ b/main/ota.h
+@@ -12,6 +12,7 @@
+ 
+ class Ota {
+ public:
++    bool HasCheckVersionUrl() { return !GetCheckVersionUrl().empty(); }
+     Ota();
+     ~Ota();
+ 

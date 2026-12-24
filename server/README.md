@@ -4,7 +4,7 @@ A small server you run yourself. The gadget streams a recording to it. The serve
 
 It is one Python file with one dependency.
 
-> **Status:** built and tested on one computer with a pretend gadget. The gadget firmware that talks to it is not released yet, and it has not been tried with a real speech-to-text service. See [what is tested](#what-is-tested).
+> **Status:** built and tested with a pretend gadget, and it has received one short recording from a real gadget running the [firmware](../firmware/). It has not been tried with a real speech-to-text service or real mail. See [what is tested](#what-is-tested).
 
 ## What it does
 

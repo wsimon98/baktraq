@@ -28,6 +28,7 @@ class ProcessingWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, par
         for (r in RecordingStore.list()) {
             if (isStopped || !prefs.autoProcess) break
             try {
+                if (r.problem != null) continue
                 if (r.lines.isEmpty() && Actions.transcribe(applicationContext, prefs, r.id) {} != null) {
                     failed = true; continue
                 }

@@ -30,7 +30,7 @@ if (-not (Test-Path $py)) {
     if ($base.Count -gt 1) { $rest = $base[1..($base.Count - 1)] }
     & $exe @rest -m venv $venv
     if ($LASTEXITCODE -ne 0) { Write-Host 'Could not set up Python tools.'; exit 3 }
-    & $py -m pip install --quiet --disable-pip-version-check 'esptool>=5,<6'
+    & $py -m pip install --quiet --disable-pip-version-check 'esptool>=5,<6' 'esp-idf-nvs-partition-gen>=0.1,<1'
     if ($LASTEXITCODE -ne 0) {
         Remove-Item -Recurse -Force $venv
         Write-Host 'Could not download esptool. Check the internet connection and run this again.'

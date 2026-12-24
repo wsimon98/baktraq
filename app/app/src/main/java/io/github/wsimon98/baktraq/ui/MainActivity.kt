@@ -35,6 +35,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.wsimon98.baktraq.R
 import io.github.wsimon98.baktraq.data.Prefs
+import io.github.wsimon98.baktraq.pickup.GadgetPickup
+import io.github.wsimon98.baktraq.service.GadgetReceiver
 
 sealed interface Screen {
     data object Home : Screen
@@ -65,6 +67,9 @@ class MainActivity : ComponentActivity() {
         val prefs = Prefs(this)
         SystemBars.apply(this, prefs.keepScreenOn)
         if (intent?.getBooleanExtra(EXTRA_NEED_MIC, false) == true) micAsked++
+        // "Receive on this phone" starts with the app if it is switched on (and at boot), and pickup runs now.
+        if (prefs.receiverOn) GadgetReceiver.apply(this)
+        runCatching { GadgetPickup.kick(this) }
 
         setContent {
             BaktraqTheme {

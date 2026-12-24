@@ -1,5 +1,6 @@
 package io.github.wsimon98.baktraq.ui
 
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -86,6 +87,12 @@ fun LibraryScreen(go: (Screen) -> Unit) {
                         Text(Fmt.dur(r.durationMs) + if (r.bookmarks.isNotEmpty()) "  ★${r.bookmarks.size}" else "",
                             color = p.text2, fontSize = 13.sp)
                     }
+                    if (r.fromGadget || r.problem != null) {
+                        Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (r.fromGadget) GadgetTag()
+                            r.problem?.let { Text(it, color = p.redText, fontSize = 12.sp) }
+                        }
+                    }
                     val send = remember(sendVersion, r.id) { ServerSendStore.get(r.id).state }
                     if (sendOn || send != SendState.NONE) {
                         Text("Your server: " + send.label, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp),
@@ -111,6 +118,14 @@ fun LibraryScreen(go: (Screen) -> Unit) {
             }
         }
     }
+}
+
+/** The small "gadget" tag on recordings that came from the gadget. */
+@Composable
+fun GadgetTag() {
+    val p = Bk.colors
+    Text("gadget", color = p.text2, fontSize = 11.sp, fontWeight = FontWeight.Medium,
+        modifier = Modifier.border(1.dp, p.line, RoundedCornerShape(50)).padding(horizontal = 8.dp, vertical = 1.dp))
 }
 
 private fun snippet(r: Recording, q: String): String {

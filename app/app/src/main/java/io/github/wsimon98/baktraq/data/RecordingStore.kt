@@ -19,7 +19,14 @@ data class Recording(
     val lines: List<Line>,
     val bookmarks: List<Long>,
     val summary: String?,
+    /** Set for recordings from the gadget: "direct:<file>" (received by this phone) or "server:<id>" (picked up). */
+    val gadget: String? = null,
+    /** Set when the audio arrived but could not be opened; the received file is kept as <id>.ogg. */
+    val problem: String? = null,
 ) {
+    val fromGadget: Boolean get() = gadget != null
+    /** The server's id, for a gadget recording picked up from your server. */
+    val serverId: String? get() = gadget?.takeIf { it.startsWith("server:") }?.removePrefix("server:")
     val fullText: String get() = lines.joinToString(" ") { it.text }
 }
 
@@ -37,6 +44,10 @@ object RecordingStore {
     }
 
     fun audioFile(id: String) = File(dir, "$id.wav")
+    /** A gadget recording kept as received, because it could not be opened. */
+    fun oggFile(id: String) = File(dir, "$id.ogg")
+    /** What the player should open: the WAV, or the received file if there is no WAV. */
+    fun playableFile(id: String): File = audioFile(id).takeIf { it.exists() } ?: oggFile(id)
     private fun metaFile(id: String) = File(dir, "$id.json")
 
     fun newTempAudio(id: String) = File(dir, "$id.wav.part")
@@ -73,6 +84,8 @@ object RecordingStore {
             },
             bookmarks = (0 until bms.length()).map { bms.getLong(it) },
             summary = o.optString("summary").ifBlank { null },
+            gadget = o.optString("gadget").ifBlank { null },
+            problem = o.optString("problem").ifBlank { null },
         )
     }.getOrNull()
 
@@ -87,6 +100,8 @@ object RecordingStore {
             })
             .put("bookmarks", JSONArray().apply { r.bookmarks.sorted().forEach { put(it) } })
             .put("summary", r.summary ?: "")
+        r.gadget?.let { o.put("gadget", it) }
+        r.problem?.let { o.put("problem", it) }
         val tmp = File(dir, "${r.id}.json.tmp")
         tmp.writeText(o.toString())
         java.nio.file.Files.move(tmp.toPath(), metaFile(r.id).toPath(),
@@ -96,7 +111,7 @@ object RecordingStore {
 
     @Synchronized
     fun delete(id: String) {
-        audioFile(id).delete(); metaFile(id).delete()
+        audioFile(id).delete(); oggFile(id).delete(); metaFile(id).delete()
         ServerSendStore.remove(id)
         _version.value++
     }
@@ -116,6 +131,10 @@ object RecordingStore {
             }
         }
     }
+
+    /** The library recording made from this gadget recording, if any. */
+    @Synchronized
+    fun findGadget(ref: String): Recording? = list().firstOrNull { it.gadget == ref }
 
     @Synchronized
     fun pruneOlderThan(days: Int) {

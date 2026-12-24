@@ -51,6 +51,7 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    testImplementation("junit:junit:4.13.2")
 }
 
 // The on-phone speech library (sherpa-onnx, Apache-2.0) is 52 MB, so it is not kept in this repository.

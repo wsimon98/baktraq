@@ -119,6 +119,33 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("server_wifi", true)
         set(v) = sp.edit().putBoolean("server_wifi", v).apply()
 
+    // ---- Receive on this phone (the gadget sends straight to the phone; off by default)
+
+    var receiverOn: Boolean
+        get() = sp.getBoolean("rx_on", false)
+        set(v) = sp.edit().putBoolean("rx_on", v).apply()
+
+    var receiverPort: Int
+        get() = sp.getInt("rx_port", 8750)
+        set(v) = sp.edit().putInt("rx_port", v).apply()
+
+    /** The key the gadget must send. Made on first use. */
+    val receiverKey: String
+        get() = sp.getString("rx_key", null)?.takeIf { it.isNotBlank() } ?: newReceiverKey()
+
+    /** 32 url-safe characters from [java.security.SecureRandom]. The old key stops working. */
+    fun newReceiverKey(): String {
+        val b = ByteArray(24).also { java.security.SecureRandom().nextBytes(it) }
+        val k = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(b)
+        sp.edit().putString("rx_key", k).commit()
+        return k
+    }
+
+    /** Who turns gadget recordings on your server into text, as last seen: "phone", "server" or "" (unknown). */
+    var gadgetTranscriber: String
+        get() = sp.getString("gadget_transcriber", "") ?: ""
+        set(v) = sp.edit().putString("gadget_transcriber", v).apply()
+
     /** Whether the app has asked Android for this permission before (to tell "refused twice" from "never asked"). */
     fun wasAsked(key: String): Boolean = sp.getBoolean("asked_$key", false)
     fun markAsked(key: String) = sp.edit().putBoolean("asked_$key", true).apply()

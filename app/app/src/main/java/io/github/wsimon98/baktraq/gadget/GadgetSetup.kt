@@ -15,7 +15,7 @@ data class AccessPoint(val ssid: String, val rssi: Int, val authmode: Int)
 /** The gadget's own set-up hotspot at 192.168.4.1 (not a server). All calls go over [Network]. */
 object GadgetSetup {
     /** The set-up hotspot's name starts with this. */
-    const val HOTSPOT_PREFIX = "Xiaozhi-"
+    const val HOTSPOT_PREFIX = "baktraq-"
     private const val BASE = "http://192.168.4.1"
 
     private fun get(n: Network, path: String) = Http.call(BASE + path, network = n, connectMs = 5_000, readMs = 15_000)

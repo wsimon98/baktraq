@@ -1,0 +1,4 @@
+# baktraq build of the AIPI-Lite firmware. Nothing here names a server: the receiver is set at Wi-Fi set-up.
+CONFIG_BOARD_TYPE_XORIGIN_AIPI_LITE=y
+CONFIG_LANGUAGE_EN_US=y
+CONFIG_OTA_URL=""

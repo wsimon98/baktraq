@@ -27,7 +27,7 @@ if [ ! -x "$py" ]; then
         echo "Could not set up Python tools. On Debian or Ubuntu: sudo apt install python3-venv"
         exit 3
     fi
-    if ! "$py" -m pip install --quiet --disable-pip-version-check 'esptool>=5,<6'; then
+    if ! "$py" -m pip install --quiet --disable-pip-version-check 'esptool>=5,<6' 'esp-idf-nvs-partition-gen>=0.1,<1'; then
         rm -rf "$venv"
         echo "Could not download esptool. Check the internet connection and run this again."
         exit 3

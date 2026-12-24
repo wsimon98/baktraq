@@ -2,7 +2,7 @@
 
 A small tool that puts baktraq firmware on the gadget over USB. It works on Windows and Linux and wraps Espressif's `esptool`.
 
-> **Status:** the tool is written and its checks are tested, but it has **not been tried on a real gadget yet**, and there is no public firmware bundle to flash yet. See [what is tested](#what-is-tested).
+> **Status:** used on one real gadget from Windows: check, backup, a first install with settings, and a settings-only write all worked. There is no ready-made firmware bundle to download yet; [build one](../firmware/#building-it). See [what is tested](#what-is-tested).
 
 ## What you need
 
@@ -10,7 +10,7 @@ A small tool that puts baktraq firmware on the gadget over USB. It works on Wind
 - Python 3.10 or newer. On Windows get it from [python.org](https://www.python.org/downloads/) and tick "Add python.exe to PATH". On Linux it is usually there already (`sudo apt install python3 python3-venv` if not).
 - A firmware bundle: one `.zip` file.
 
-The first run downloads `esptool` into a private `.venv` folder next to the scripts. Nothing is installed system-wide.
+The first run downloads Espressif's `esptool` and settings tool into a private `.venv` folder next to the scripts. Nothing is installed system-wide.
 
 ## Windows
 
@@ -19,7 +19,8 @@ Open PowerShell in this folder.
 ```powershell
 .\flash.ps1 check                              # is the right gadget plugged in?
 .\flash.ps1 flash firmware.zip --dry-run       # check the bundle, show the plan, touch nothing
-.\flash.ps1 flash firmware.zip --full          # first install
+.\flash.ps1 backup before.bin                  # optional: keep a copy of what is on the gadget now
+.\flash.ps1 flash firmware.zip --full --setup my-setup.toml    # first install, with your Wi-Fi and receiver
 .\flash.ps1 flash firmware.zip                 # later updates
 ```
 
@@ -35,7 +36,8 @@ powershell -ExecutionPolicy Bypass -File .\flash.ps1 flash firmware.zip --full
 chmod +x flash.sh
 ./flash.sh check
 ./flash.sh flash firmware.zip --dry-run
-./flash.sh flash firmware.zip --full           # first install
+./flash.sh backup before.bin
+./flash.sh flash firmware.zip --full --setup my-setup.toml    # first install, with your Wi-Fi and receiver
 ./flash.sh flash firmware.zip                  # later updates
 ```
 
@@ -54,6 +56,31 @@ sudo usermod -aG dialout $USER
 
 An update first reads the gadget's layout. If the gadget has never had baktraq on it, the tool stops and tells you to use `--full`.
 
+## Wi-Fi and receiver settings over USB
+
+Copy [setup.example.toml](setup.example.toml) to a file of your own and fill it in:
+
+```toml
+wifi_name = "My Wi-Fi"
+wifi_password = "its password"
+receiver = "ws://192.168.1.50:8750/record/"   # from the app ("Receive on this phone") or your server
+key = "this gadget's key"
+```
+
+Then either add `--setup my-setup.toml` to a `flash` command, or write only the settings and leave the firmware alone:
+
+```
+flash.ps1 setup my-setup.toml
+```
+
+- It **replaces** everything saved on the gadget: Wi-Fi networks, receiver, key, volume. The file may name a second network (`wifi2_name`, `wifi2_password`), for example your phone's hotspot.
+- Your file holds your Wi-Fi password. Keep it out of shared folders. The tool never prints the password or the key, and the temporary files it builds from them are deleted when it finishes.
+- You can also skip all this: with no saved Wi-Fi the gadget opens its own set-up hotspot.
+
+## Backup
+
+`backup <file>` reads the whole 16 MB of the gadget into one file and writes nothing to the gadget. It takes about five minutes. The file holds the gadget's saved Wi-Fi password and keys, so keep it private. To put a backup back, use `esptool write-flash 0 <file>`.
+
 ## What the tool checks before it writes anything
 
 1. Every file in the bundle matches its checksum.
@@ -70,7 +97,7 @@ If any check fails, nothing is written.
 |---|---|---|
 | `0x0` | Bootloader | up to the partition table |
 | `0x8000` | Partition table | 3 KB |
-| `0x9000` | Settings (never written; only erased with `--erase-settings`) | 16 KB |
+| `0x9000` | Settings (written only with `--setup` or `setup`; erased only with `--erase-settings`) | 16 KB |
 | `0xd000` | Boot selector | 8 KB |
 | `0x20000` | App | 4 MB |
 | `0x800000` | Assets (sounds, fonts, speech models) | 8 MB |
@@ -86,7 +113,7 @@ Flash settings: mode `dio`, 80 MHz, 16 MB.
 
 ## What is tested
 
-Tested without a gadget (`python -m unittest discover -s tests -v`, 13 tests):
+Tested without a gadget (`python -m unittest discover -s tests -v`, 18 tests):
 
 - Bundles are built with the real addresses and flash settings.
 - A damaged, missing, oversized or misaddressed file is refused, and so is a bundle for another chip.
@@ -94,9 +121,17 @@ Tested without a gadget (`python -m unittest discover -s tests -v`, 13 tests):
 - Zip bundles work, and a zip that tries to write outside its folder is refused.
 - Port choice, and reading the chip and flash size from `esptool`'s output.
 - `esptool` 5.7 accepts the exact options the tool passes.
+- Settings files: good ones give the exact entries the gadget reads; bad ones are refused with a reason; the password and key never appear in the output.
 - `flash.ps1` was run on Windows 11 in dry-run mode.
 
-**Not tested yet:** anything that talks to a real gadget (`check`, the layout read, the actual write, `--erase-settings`). `flash.sh` was run on Ubuntu only as far as its "install python3-venv" message, because that machine lacked the package; a full Linux run is still to do.
+Tried on one real gadget, from Windows, on 24 December 2026:
+
+- `ports` and `check` found it and named the chip and flash size.
+- `backup` read all 16 MB.
+- `flash --full --setup` wrote all five parts and the settings, each verified, and the gadget started on the new firmware and joined the Wi-Fi from the settings file.
+- `setup` alone replaced the settings (twice) and the gadget used the new receiver each time.
+
+**Not tested yet:** an update without `--full` (the layout read), `--erase-settings`, and anything on Linux with a gadget. `flash.sh` was run on Ubuntu only as far as its "install python3-venv" message, because that machine lacked the package.
 
 ## For developers: making a bundle
 

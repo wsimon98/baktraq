@@ -9,6 +9,8 @@ import io.github.wsimon98.baktraq.net.UnreachableException
 import io.github.wsimon98.baktraq.net.str
 import org.json.JSONArray
 import org.json.JSONObject
+import io.github.wsimon98.baktraq.pickup.PickupParse
+import io.github.wsimon98.baktraq.pickup.WaitingItem
 import java.io.File
 import java.io.IOException
 import java.net.URLEncoder
@@ -35,6 +37,10 @@ data class ServerStatus(
     val api: Int,
     val transcription: Boolean,
     val gadgets: List<GadgetInfo>,
+    /** Who turns gadget recordings into text: "phone", "server", or "" from an older server. */
+    val transcriber: String = "",
+    /** Gadget recordings waiting for this phone to turn them into text. */
+    val waitingForPhone: Int = 0,
 )
 
 data class ServerRecording(
@@ -105,7 +111,8 @@ object ServerApi {
                 recording = rec?.let { GadgetRecordingNow(it.str("id"), it.optLong("seconds")) },
             )
         }
-        return ServerStatus(o.str("server"), o.optInt("api"), o.optBoolean("transcription"), gadgets)
+        return ServerStatus(o.str("server"), o.optInt("api"), o.optBoolean("transcription"), gadgets,
+            transcriber = o.str("transcriber"), waitingForPhone = o.optInt("waiting_for_phone"))
     }
 
     private fun parseRecording(o: JSONObject): ServerRecording {
@@ -174,6 +181,43 @@ object ServerApi {
         return UploadResult(id, o.str("status"))
     }
 
+    private fun post(p: Prefs, path: String, body: JSONObject): HttpResult =
+        route.call(p.serverHome, p.serverAway) { base, connectMs ->
+            Http.call(base + path, "POST", headers(p), Body.json(body), connectMs = connectMs, readMs = 30_000)
+        }
+
+    /** Choose who turns the gadget's recordings into text: "phone" or "server". Returns the server's answer. */
+    fun setTranscriber(p: Prefs, mode: String): String =
+        okJson(post(p, "/api/transcriber", JSONObject().put("mode", mode))).str("transcriber")
+
+    /** Gadget recordings waiting for this phone to turn them into text. */
+    fun waitingForPhone(p: Prefs): List<WaitingItem> {
+        val r = get(p, "/api/recordings?status=waiting_for_phone&limit=100")
+        if (!r.ok) fail(r)
+        return try { PickupParse.waiting(r.body) } catch (e: IllegalArgumentException) {
+            throw ServerException(r.code, null, "Unexpected answer from your server")
+        }
+    }
+
+    /** Download a recording's audio (Ogg Opus) into [dest]. */
+    fun downloadAudio(p: Prefs, id: String, dest: File) {
+        val r = route.call(p.serverHome, p.serverAway) { base, connectMs ->
+            Http.download(base + "/api/recordings/" + enc(id) + "/audio", dest, headers(p) - "Accept",
+                connectMs = connectMs, readMs = 60_000, maxBytes = MAX_BYTES)
+        }
+        if (!r.ok) fail(r)
+    }
+
+    /**
+     * Hand in the text this phone made. Safe to repeat. Throws a [ServerException] with code
+     * [ALREADY_DONE] when the server got there first.
+     */
+    fun handInTranscript(p: Prefs, id: String, transcript: String) {
+        okJson(post(p, "/api/recordings/" + enc(id) + "/transcript", JSONObject().put("transcript", transcript)))
+    }
+
+    const val ALREADY_DONE = "ALREADY_DONE"
+
     /** One line for the Settings "Test" button. */
     fun test(p: Prefs): String = try {
         when {
@@ -199,6 +243,7 @@ object ServerApi {
         "transcribed" -> "turned into text"
         "saved" -> "saved (no transcription set up)"
         "failed" -> "could not be turned into text"
+        "waiting_for_phone" -> "waiting for this phone to turn it into text"
         null, "" -> "received"
         else -> status
     }

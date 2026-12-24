@@ -53,6 +53,11 @@ def run(*argv):
     return code, out.getvalue(), err.getvalue()
 
 
+def run2(*argv):
+    code, out, err = run(*argv)
+    return code, out + err
+
+
 class FlasherTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -157,6 +162,70 @@ class FlasherTests(unittest.TestCase):
         code, _, err = run("flash", str(self.build), "--dry-run")
         self.assertEqual(code, 2)
         self.assertIn("manifest.json", err)
+
+
+    # ---- settings over USB --------------------------------------------------------------------------------------------
+    def setup_file(self, text):
+        path = self.dir / "setup.toml"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    GOOD = 'wifi_name = "Home, sweet"\nwifi_password = "correct horse"\nreceiver = "ws://192.168.1.50:8750/record/"\nkey = "gadget-key-123"\nvolume = 55\n'
+
+    def test_setup_dry_run_shows_the_plan_and_never_the_password_or_key(self):
+        code, out = run2("flash", str(self.bundle), "--full", "--setup", str(self.setup_file(self.GOOD)), "--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn('Wi-Fi "Home, sweet" (with its password)', out)
+        self.assertIn("receiver ws://192.168.1.50:8750/record/ (with a key)", out)
+        self.assertIn("0x009000  settings", out)
+        self.assertIn("0x9000 <settings image>", out)
+        self.assertNotIn("correct horse", out)
+        self.assertNotIn("gadget-key-123", out)
+        code, out = run2("setup", str(self.setup_file(self.GOOD)), "--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("correct horse", out)
+
+    def test_setup_and_erase_settings_together_is_refused(self):
+        code, out = run2("flash", str(self.bundle), "--full", "--erase-settings", "--setup", str(self.setup_file(self.GOOD)), "--dry-run")
+        self.assertEqual(code, 2)
+        self.assertIn("leave out --erase-settings", out)
+
+    def test_bad_setup_files_are_refused_with_a_reason(self):
+        for text, reason in (('receiver = "http://x/"', "ws://"), ('wifi_name = "a"\nwifi_password = "short"', "8 to 63"),
+                             ('wifi_password = "long enough"\nreceiver = "ws://h/record/"', "wifi_name is empty"),
+                             ('key = "k"\nwifi_name = "a"', "receiver is empty"), ('volume = 0\nwifi_name = "a"', "1 to 100"),
+                             ('wifi = "a"', "does not know"), ("", "nothing to write"), ('wifi_name = "a', "not readable"),
+                             ('wifi_name = "a"\nreceiver = "ws://h/record/"\nkey = "has space"', "space")):
+            code, out = run2("setup", str(self.setup_file(text)), "--dry-run")
+            self.assertEqual(code, 2, text)
+            self.assertIn(reason, out, text)
+        code, out = run2("setup", str(self.dir / "nope.toml"), "--dry-run")
+        self.assertIn("No settings file", out)
+
+    def test_settings_image_holds_what_the_gadget_reads(self):
+        try:
+            import esp_idf_nvs_partition_gen  # noqa: F401
+        except ImportError:
+            self.skipTest("esp-idf-nvs-partition-gen is not installed")
+        setup = bf.load_setup(self.setup_file(self.GOOD))
+        self.assertEqual(bf.setup_rows(setup), [("wifi", "ssid", "string", "Home, sweet"), ("wifi", "password", "string", "correct horse"),
+                                                 ("wifi", "rec_url", "string", "ws://192.168.1.50:8750/record/"),
+                                                 ("wifi", "rec_key", "string", "gadget-key-123"), ("audio", "output_volume", "i32", "55")])
+        image = bf.settings_image(setup, 0x4000, self.dir)
+        data = image.read_bytes()
+        self.assertEqual(len(data), 0x4000)
+        for expected in (b"wifi", b"ssid", b"Home, sweet\x00", b"correct horse\x00", b"rec_url", b"ws://192.168.1.50:8750/record/\x00",
+                         b"rec_key", b"gadget-key-123\x00", b"audio", b"output_volume"):
+            self.assertIn(expected, data)
+        self.assertEqual(data[0x3000:], b"\xff" * 0x1000, "the last page stays free, as the gadget needs")
+        self.assertFalse((self.dir / "settings.csv").exists(), "the plain-text table with the password is removed")
+
+    def test_backup_never_overwrites(self):
+        existing = self.dir / "old.bin"
+        existing.write_bytes(b"x")
+        code, out = run2("backup", str(existing))
+        self.assertEqual(code, 2)
+        self.assertIn("never overwritten", out)
 
 
 class PureTests(unittest.TestCase):

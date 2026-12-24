@@ -33,6 +33,7 @@ import io.github.wsimon98.baktraq.data.Prefs
 import io.github.wsimon98.baktraq.gadget.AccessPoint
 import io.github.wsimon98.baktraq.gadget.GadgetSetup
 import io.github.wsimon98.baktraq.net.UnreachableException
+import io.github.wsimon98.baktraq.pickup.GadgetPickup
 import io.github.wsimon98.baktraq.server.RecordingList
 import io.github.wsimon98.baktraq.server.ServerApi
 import io.github.wsimon98.baktraq.server.ServerRecording
@@ -59,6 +60,7 @@ private fun noteColor(s: String) = if (s == UNREACHABLE || s == NO_SERVER) Bk.co
 
 @Composable
 fun GadgetScreen(prefs: Prefs, go: (Screen) -> Unit) {
+    val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val p = Bk.colors
     var status by remember { mutableStateOf<ServerStatus?>(null) }
@@ -71,7 +73,12 @@ fun GadgetScreen(prefs: Prefs, go: (Screen) -> Unit) {
         loading = true
         scope.launch {
             val r = withContext(Dispatchers.IO) { runCatching { ServerApi.status(prefs) } }
-            r.onSuccess { status = it; statusErr = null }.onFailure { statusErr = friendly(it) }
+            r.onSuccess { st ->
+                status = st; statusErr = null
+                if (st.transcriber.isNotBlank()) prefs.gadgetTranscriber = st.transcriber
+                GadgetPickup.schedule(ctx)
+                GadgetPickup.kick(ctx)
+            }.onFailure { statusErr = friendly(it) }
             loading = false
         }
     }
@@ -79,14 +86,19 @@ fun GadgetScreen(prefs: Prefs, go: (Screen) -> Unit) {
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 12.dp).verticalScroll(rememberScrollState())) {
         ScreenTitle("Gadget")
+        ReceiveOnPhoneCard(prefs)
+        Spacer(Modifier.height(16.dp))
         if (hasServer) {
             StatusCard(status, statusErr, loading) { refresh() }
+            Spacer(Modifier.height(12.dp))
+            TranscriberCard(prefs, status, go) { refresh() }
         } else {
             Column(Modifier.fillMaxWidth().card(p).padding(16.dp)) {
                 Text("No server set", color = p.ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(4.dp))
-                Text("Your gadget sends its recordings to your own baktraq server. Add the server's address in " +
-                    "Settings to see the gadget and what it recorded here. You can still put the gadget on Wi-Fi below.",
+                Text("The gadget can send its recordings to this phone (above) or to your own baktraq server. " +
+                    "Add the server's address in Settings to see the gadget and what it recorded there. " +
+                    "You can still put the gadget on Wi-Fi below.",
                     color = p.text2, fontSize = 14.sp, lineHeight = 20.sp)
             }
         }

@@ -23,6 +23,7 @@ import io.github.wsimon98.baktraq.data.Prefs
 import io.github.wsimon98.baktraq.data.Processing
 import io.github.wsimon98.baktraq.data.Provider
 import io.github.wsimon98.baktraq.data.cleanKey
+import io.github.wsimon98.baktraq.pickup.GadgetPickup
 import io.github.wsimon98.baktraq.server.ServerApi
 import io.github.wsimon98.baktraq.server.ServerSend
 import io.github.wsimon98.baktraq.service.Recorder
@@ -281,10 +282,12 @@ private fun ServerSettings(prefs: Prefs) {
         SwitchRow("Automatically after each saved recording", auto, modifier = Modifier.padding(start = 16.dp)) {
             auto = it; prefs.serverAuto = it
         }
-        SwitchRow("Only on Wi-Fi", wifi, modifier = Modifier.padding(start = 16.dp)) {
-            wifi = it; prefs.serverWifiOnly = it
-            ServerSend.requeueWaiting(ctx)
-        }
+    }
+    SwitchRow("Only on Wi-Fi", wifi,
+        detail = "For everything sent to or fetched from your server, including gadget recordings this phone turns into text.") {
+        wifi = it; prefs.serverWifiOnly = it
+        ServerSend.requeueWaiting(ctx)
+        GadgetPickup.schedule(ctx)
     }
 }
 

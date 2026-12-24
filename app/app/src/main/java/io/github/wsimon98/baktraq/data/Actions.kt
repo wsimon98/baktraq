@@ -20,6 +20,7 @@ object Actions {
     /** Transcribe a saved file, replacing its transcript. Returns an error message or null. */
     fun transcribe(ctx: Context, prefs: Prefs, id: String, progress: (Float) -> Unit): String? {
         val rec = RecordingStore.load(id) ?: return "Recording not found"
+        if (!RecordingStore.audioFile(id).exists()) return rec.problem ?: "The audio could not be opened"
         val useCloud = when {
             prefs.engine == Engine.CLOUD && prefs.allowsApi() -> true
             DeviceModel.installed(ctx) -> false
@@ -86,6 +87,7 @@ object Actions {
     /** Copy audio to Music/baktraq and transcript to Documents/baktraq (visible to other apps). */
     fun export(ctx: Context, id: String): String {
         val r = RecordingStore.load(id) ?: return "Recording not found"
+        if (!RecordingStore.audioFile(id).exists()) return r.problem ?: "The audio could not be opened"
         val name = "baktraq " + id.substringBeforeLast('-')
         val cr = ctx.contentResolver
         val audio = cr.insert(MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), ContentValues().apply {
@@ -106,6 +108,7 @@ object Actions {
     }
 
     fun shareAudio(ctx: Context, id: String) {
+        if (!RecordingStore.audioFile(id).exists()) return
         val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", RecordingStore.audioFile(id))
         ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("audio/wav")
             .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share audio"))

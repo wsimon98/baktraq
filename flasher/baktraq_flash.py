@@ -6,11 +6,15 @@ Run it through flash.ps1 (Windows) or flash.sh (Linux), which set up Python's es
   flash  <bundle>              update: app, assets and the boot selector. Wi-Fi and settings are kept.
   flash  <bundle> --full       first install: also the bootloader and the partition table.
   flash  <bundle> --dry-run    check the bundle and show what would be written. Touches nothing.
+  flash  <bundle> --setup F    also write Wi-Fi and receiver settings from the file F (see setup.example.toml).
+  setup  F                     write only the settings from F. The firmware is left alone.
+  backup <file>                read everything on the gadget into one file. Writes nothing to the gadget.
   check                        connect and report the chip and flash size. Writes nothing.
   ports                        list serial ports.
   make-bundle <build> <out>    (developers) pack an ESP-IDF build folder into a bundle.
 """
 import argparse
+import csv
 import hashlib
 import json
 import re
@@ -19,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -275,14 +280,123 @@ def layout_matches(port, bundle):
     return there == parse_partition_table(bundle.path("partition-table").read_bytes())
 
 
-def write_command(port, bundle, roles, baud):
+def write_command(port, bundle, roles, baud, extra=()):
+    """extra: (offset, file) pairs written in the same go, e.g. a settings image."""
     flash = bundle.manifest.get("flash", {})
     cmd = ["--chip", CHIP, "--port", port, "--baud", str(baud), "--before", "default-reset", "--after", "hard-reset",
            "write-flash", "--flash-mode", flash.get("mode", "dio"), "--flash-freq", flash.get("freq", "80m"),
            "--flash-size", flash.get("size", "16MB")]
-    for role in sorted(roles, key=bundle.offset):
-        cmd += [hex(bundle.offset(role)), str(bundle.path(role))]
+    parts = [(bundle.offset(role), str(bundle.path(role))) for role in roles] + [(o, str(f)) for o, f in extra]
+    for offset, path in sorted(parts):
+        cmd += [hex(offset), path]
     return cmd
+
+
+# ---- settings written over USB: Wi-Fi, where recordings go, this gadget's key ---------------------------------------
+SETUP_KEYS = ("wifi_name", "wifi_password", "wifi2_name", "wifi2_password", "receiver", "key", "volume")
+
+
+def load_setup(path):
+    path = Path(path)
+    if not path.is_file():
+        raise Problem("No settings file at %s. Copy setup.example.toml, fill it in, and point --setup at it." % path)
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        raise Problem("The settings file %s is not readable: %s" % (path.name, e))
+    unknown = sorted(set(raw) - set(SETUP_KEYS))
+    if unknown:
+        raise Problem("The settings file has a line this tool does not know: %s. Allowed: %s." % (unknown[0], ", ".join(SETUP_KEYS)))
+    wifi, password = str(raw.get("wifi_name", "")), str(raw.get("wifi_password", ""))
+    receiver, key = str(raw.get("receiver", "")).strip(), str(raw.get("key", "")).strip()
+    if not wifi and not receiver:
+        raise Problem("The settings file sets neither wifi_name nor receiver, so there is nothing to write.")
+    if len(wifi.encode()) > 32:
+        raise Problem("wifi_name is longer than a Wi-Fi name can be (32 characters).")
+    if password and not 8 <= len(password.encode()) <= 63:
+        raise Problem("wifi_password must be 8 to 63 characters, or empty for an open network.")
+    if password and not wifi:
+        raise Problem("wifi_password is set but wifi_name is empty.")
+    wifi2, password2 = str(raw.get("wifi2_name", "")), str(raw.get("wifi2_password", ""))
+    if wifi2 and not wifi:
+        raise Problem("wifi2_name is set but wifi_name is empty: fill in the first network first.")
+    if len(wifi2.encode()) > 32 or (password2 and not 8 <= len(password2.encode()) <= 63) or (password2 and not wifi2):
+        raise Problem("The second network is not right: a name of up to 32 characters, a password of 8 to 63 or empty.")
+    if receiver and not re.match(r"^wss?://[^\s/]+(/\S*)?$", receiver):
+        raise Problem("receiver must look like ws://192.168.1.50:8750/record/ (ws:// or wss://).")
+    if len(receiver) > 240 or len(key) > 190 or re.search(r"\s", key):
+        raise Problem("receiver or key is too long, or the key has a space in it.")
+    if key and not receiver:
+        raise Problem("key is set but receiver is empty.")
+    volume = raw.get("volume")
+    if volume is not None and (not isinstance(volume, int) or isinstance(volume, bool) or not 1 <= volume <= 100):
+        raise Problem("volume must be a whole number from 1 to 100.")
+    return {"wifi_name": wifi, "wifi_password": password, "wifi2_name": wifi2, "wifi2_password": password2,
+            "receiver": receiver, "key": key, "volume": volume}
+
+
+def setup_rows(setup):
+    """The settings as the gadget stores them: (namespace, key, type, value)."""
+    rows = []
+    if setup["wifi_name"]:
+        rows += [("wifi", "ssid", "string", setup["wifi_name"]), ("wifi", "password", "string", setup["wifi_password"])]
+    if setup.get("wifi2_name"):
+        rows += [("wifi", "ssid1", "string", setup["wifi2_name"]), ("wifi", "password1", "string", setup["wifi2_password"])]
+    if setup["receiver"]:
+        rows += [("wifi", "rec_url", "string", setup["receiver"])]
+        if setup["key"]:
+            rows += [("wifi", "rec_key", "string", setup["key"])]
+    if setup["volume"] is not None:
+        rows += [("audio", "output_volume", "i32", str(setup["volume"]))]
+    return rows
+
+
+def describe_setup(setup):
+    said = []
+    if setup["wifi_name"]:
+        said.append("Wi-Fi \"%s\" (%s)" % (setup["wifi_name"], "with its password" if setup["wifi_password"] else "open network"))
+    if setup.get("wifi2_name"):
+        said.append("second Wi-Fi \"%s\"" % setup["wifi2_name"])
+    if setup["receiver"]:
+        said.append("receiver %s (%s)" % (setup["receiver"], "with a key" if setup["key"] else "no key"))
+    if setup["volume"] is not None:
+        said.append("volume %d" % setup["volume"])
+    return ", ".join(said)
+
+
+def settings_image(setup, size, folder):
+    """Build the settings area as one file with Espressif's own generator. The file holds the Wi-Fi password:
+    it is made in a temporary folder that the caller deletes."""
+    table = Path(folder) / "settings.csv"
+    image = Path(folder) / "settings.bin"
+    with open(table, "w", newline="", encoding="utf-8") as fh:
+        out = csv.writer(fh)
+        out.writerow(["key", "type", "encoding", "value"])
+        space = None
+        for namespace, key, kind, value in sorted(setup_rows(setup), key=lambda r: r[0]):
+            if namespace != space:
+                out.writerow([namespace, "namespace", "", ""])
+                space = namespace
+            out.writerow([key, "data", kind, value])
+    done = subprocess.run([sys.executable, "-m", "esp_idf_nvs_partition_gen", "generate", str(table), str(image), hex(size)],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    table.unlink(missing_ok=True)
+    if done.returncode != 0 or not image.is_file() or image.stat().st_size != size:
+        if "No module named" in done.stdout:
+            raise Problem("The settings tool is not installed. Run this through flash.ps1 or flash.sh, or:\n"
+                          "  pip install esp-idf-nvs-partition-gen")
+        raise Problem("Could not build the settings: %s" % (done.stdout.strip().splitlines() or ["no output"])[-1])
+    return image
+
+
+def read_table(port):
+    with tempfile.TemporaryDirectory(prefix="baktraq-read-") as tmp:
+        got = Path(tmp) / "table.bin"
+        code, _ = esptool(["--chip", CHIP, "--port", port, "--after", "no-reset", "read-flash",
+                           hex(0x8000), hex(PARTITION_TABLE_SIZE), str(got)], capture=True)
+        if code != 0 or not got.exists():
+            raise Problem("Could not read the gadget's layout.")
+        return parse_partition_table(got.read_bytes())
 
 
 # ---- commands --------------------------------------------------------------------------------------------------
@@ -299,7 +413,15 @@ def cmd_flash(a):
         for role in sorted(roles, key=bundle.offset):
             print("  0x%06x  %-16s %9d bytes" % (bundle.offset(role), role, bundle.path(role).stat().st_size))
         nvs = find_partition(table, "data", 0x02, None)
+        setup = load_setup(a.setup) if a.setup else None
+        if setup:
+            if nvs is None:
+                raise Problem("This bundle's layout has no settings area to write.")
+            print("  0x%06x  settings         %9d bytes (replaces what the gadget has saved)" % (nvs["offset"], nvs["size"]))
+            print("Setup:  %s" % describe_setup(setup))
         if a.erase_settings:
+            if setup:
+                raise Problem("--setup already replaces the settings; leave out --erase-settings.")
             if not a.full:
                 raise Problem("--erase-settings only goes with --full.")
             if nvs is None:
@@ -312,7 +434,8 @@ def cmd_flash(a):
             except Problem:
                 pass
             print("\nDry run. Nothing was opened or written. The command would be:")
-            print("  esptool " + " ".join(write_command(port, bundle, roles, a.baud)))
+            extra = [(nvs["offset"], "<settings image>")] if setup else []
+            print("  esptool " + " ".join(write_command(port, bundle, roles, a.baud, extra)))
             return 0
         port = choose_port(list_ports(), a.port)
         print("\nGadget:  looking on %s ..." % port)
@@ -330,7 +453,9 @@ def cmd_flash(a):
             code, _ = esptool(["--chip", CHIP, "--port", port, "--after", "no-reset", "erase-region", hex(nvs["offset"]), hex(nvs["size"])])
             if code != 0:
                 raise Problem("Erasing the settings failed. Nothing else was written.")
-        code, _ = esptool(write_command(port, bundle, roles, a.baud))
+        with tempfile.TemporaryDirectory(prefix="baktraq-setup-") as tmp:
+            extra = [(nvs["offset"], settings_image(setup, nvs["size"], tmp))] if setup else []
+            code, _ = esptool(write_command(port, bundle, roles, a.baud, extra))
         if code != 0:
             raise Problem("Flashing failed part-way. The gadget may not start until it is flashed again:\n"
                           "run the same command once more (try --baud 115200 and another cable or USB port).")
@@ -338,6 +463,50 @@ def cmd_flash(a):
         return 0
     finally:
         bundle.close()
+
+
+def cmd_setup(a):
+    setup = load_setup(a.file)
+    print("Setup:  %s" % describe_setup(setup))
+    if a.dry_run:
+        print("Dry run. Nothing was opened or written.")
+        return 0
+    port = choose_port(list_ports(), a.port)
+    print("Gadget:  looking on %s ..." % port)
+    chip, size = require_gadget(port, "16MB")
+    nvs = find_partition(read_table(port), "data", 0x02, None)
+    if nvs is None:
+        raise Problem("This gadget's layout has no settings area. Flash the firmware first.")
+    if not a.yes:
+        print("\nThis replaces the settings saved on the gadget (Wi-Fi networks, receiver, volume). The firmware stays.")
+        if input("Type yes to go ahead: ").strip().lower() != "yes":
+            print("Stopped. Nothing was written.")
+            return 1
+    with tempfile.TemporaryDirectory(prefix="baktraq-setup-") as tmp:
+        image = settings_image(setup, nvs["size"], tmp)
+        code, _ = esptool(["--chip", CHIP, "--port", port, "--baud", str(a.baud), "--before", "default-reset", "--after",
+                           "hard-reset", "write-flash", hex(nvs["offset"]), str(image)])
+    if code != 0:
+        raise Problem("Writing the settings failed. Run the same command again.")
+    print("\nDone. The gadget restarts by itself.")
+    return 0
+
+
+def cmd_backup(a):
+    out = Path(a.file)
+    if out.exists():
+        raise Problem("%s already exists. Pick another name: backups are never overwritten." % out)
+    port = choose_port(list_ports(), a.port)
+    chip, size = identify(port)
+    megabytes = re.match(r"^(\d+)MB$", size or "")
+    if not megabytes:
+        raise Problem("Could not tell how much flash the device on %s has." % port)
+    print("%s: %s, %s flash. Reading all of it; this takes a few minutes." % (port, chip, size))
+    code, _ = esptool(["--chip", CHIP, "--port", port, "--baud", str(a.baud), "read-flash", "0", hex(int(megabytes.group(1)) << 20), str(out)])
+    if code != 0 or not out.is_file():
+        raise Problem("The backup did not finish. Nothing on the gadget was changed.")
+    print("\nSaved %s (%d bytes). It holds the gadget's saved Wi-Fi password and keys: keep it private." % (out, out.stat().st_size))
+    return 0
 
 
 def cmd_check(a):
@@ -390,7 +559,20 @@ def main(argv=None):
     f.add_argument("--dry-run", action="store_true", help="check the bundle and show the plan; touch nothing")
     f.add_argument("--yes", action="store_true", help="do not ask before writing")
     f.add_argument("--skip-layout-check", action="store_true", help=argparse.SUPPRESS)
+    f.add_argument("--setup", metavar="FILE", help="also write Wi-Fi and receiver settings from this file (replaces saved settings)")
     f.set_defaults(run=cmd_flash)
+    u = sub.add_parser("setup", help="write Wi-Fi and receiver settings from a file; the firmware is left alone")
+    u.add_argument("file", help="settings file (see setup.example.toml)")
+    u.add_argument("--port")
+    u.add_argument("--baud", type=int, default=460800)
+    u.add_argument("--dry-run", action="store_true", help="check the file and show what would be set; touch nothing")
+    u.add_argument("--yes", action="store_true", help="do not ask before writing")
+    u.set_defaults(run=cmd_setup)
+    k = sub.add_parser("backup", help="read everything on the gadget into one file")
+    k.add_argument("file", help="where to save it")
+    k.add_argument("--port")
+    k.add_argument("--baud", type=int, default=460800)
+    k.set_defaults(run=cmd_backup)
     c = sub.add_parser("check", help="connect and report the chip and flash size; writes nothing")
     c.add_argument("--port")
     c.set_defaults(run=cmd_check)

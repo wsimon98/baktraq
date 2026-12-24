@@ -32,12 +32,12 @@ The phone app is also called **baktraq**. It sets the gadget up, keeps it connec
 
 | Folder | What | State |
 |---|---|---|
-| [app/](app/) | The Android app | builds; not yet tried on a phone |
-| [flasher/](flasher/) | Puts firmware on the gadget, on Windows or Linux | written; not yet tried on a real gadget |
-| [server/](server/) | The self-hosted receiver | built; tested with a pretend gadget and a pretend phone |
-| [firmware/](firmware/) | The gadget firmware | plan only; source comes later |
+| [app/](app/) | The Android app | runs on a phone and has received a recording from a real gadget; its screens are not checked by eye yet |
+| [flasher/](flasher/) | Puts firmware and your settings on the gadget, on Windows or Linux | used on a real gadget from Windows; Linux not yet |
+| [server/](server/) | The self-hosted receiver | received a recording from a real gadget; the rest tested with a pretend gadget and phone |
+| [firmware/](firmware/) | The gadget firmware | source is here; flashed and recording on one real gadget |
 | [branding/](branding/) | Icon and logo | |
 
 ## Status
 
-Early. The app and the gadget firmware are being built and tested in private first. The flasher and the server are here to read and try, but there is no firmware or app to install yet, and the pages under `docs/` describe the plan, not a finished product.
+Early, but real: on 24 December 2026 one gadget was flashed with this firmware and recorded to both the server and the phone app. A lot is still untried (each folder's README says exactly what), there are no ready-made downloads yet, so today you build the firmware and the app yourself, and some pages under `docs/` still describe the plan.

@@ -70,6 +70,58 @@ object Http {
             c.disconnect()
         }
     }
+
+    /**
+     * Blocking download of a file into [dest] (written as dest.part first, then renamed). On success the
+     * result's body is empty; on an HTTP error it holds the error text and [dest] is untouched.
+     * Refuses files larger than [maxBytes].
+     */
+    fun download(
+        url: String,
+        dest: java.io.File,
+        headers: Map<String, String> = emptyMap(),
+        connectMs: Int = 10_000,
+        readMs: Int = 60_000,
+        maxBytes: Long = Long.MAX_VALUE,
+    ): HttpResult {
+        val c = URL(url).openConnection() as HttpURLConnection
+        try {
+            c.connectTimeout = connectMs
+            c.readTimeout = readMs
+            c.useCaches = false
+            headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
+            try { c.connect() } catch (e: IOException) {
+                throw UnreachableException(e.javaClass.simpleName + (e.message?.let { ": $it" } ?: ""))
+            }
+            val code = c.responseCode
+            if (code !in 200..299) {
+                return HttpResult(code, c.errorStream?.bufferedReader()?.use { it.readText() } ?: "")
+            }
+            if (c.contentLengthLong > maxBytes) throw IOException("The file is too large")
+            val part = java.io.File(dest.path + ".part")
+            dest.parentFile?.mkdirs()
+            var total = 0L
+            c.inputStream.use { ins ->
+                part.outputStream().use { os ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val r = ins.read(buf); if (r < 0) break
+                        total += r
+                        if (total > maxBytes) { part.delete(); throw IOException("The file is too large") }
+                        os.write(buf, 0, r)
+                    }
+                }
+            }
+            if (c.contentLengthLong >= 0 && total != c.contentLengthLong) {
+                part.delete(); throw IOException("The download was cut short")
+            }
+            dest.delete()
+            if (!part.renameTo(dest)) throw IOException("Could not save the download")
+            return HttpResult(code, "")
+        } finally {
+            c.disconnect()
+        }
+    }
 }
 
 /**
