@@ -16,9 +16,10 @@ Nothing here is promised by a date. It is the order things are being built in.
 
 - [ ] The app as a receiver, so the gadget works with only a phone
 - [ ] Recording to the gadget's own storage when there is no Wi-Fi, with later sync
-- [ ] Firmware with no private settings baked in: everything set from the app
-- [ ] Ready-made firmware files and a simple flashing tool for Windows and Linux
-- [ ] A small self-hosted server package for people who want one
+- [ ] Firmware with no private settings baked in: everything set from the app ([the plan](../firmware/))
+- [x] A flashing tool for Windows and Linux: [flasher/](../flasher/). Written and its checks tested; not yet tried on a real gadget
+- [ ] Ready-made firmware files to flash with it
+- [x] A small self-hosted server: [server/](../server/). Built and tested with a pretend gadget; not yet with a real one or a real speech-to-text service
 - [ ] First public release of the app
 
 ## Later

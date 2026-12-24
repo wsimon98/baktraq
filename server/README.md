@@ -1,0 +1,115 @@
+# The baktraq receiver
+
+A small server you run yourself. The gadget streams a recording to it. The server saves the audio, has it turned into text, keeps the transcript as a Markdown file and can email it to you.
+
+It is one Python file with one dependency.
+
+> **Status:** built and tested on one computer with a pretend gadget. The gadget firmware that talks to it is not released yet, and it has not been tried with a real speech-to-text service. See [what is tested](#what-is-tested).
+
+## What it does
+
+1. The gadget connects with its own key and sends audio as it records.
+2. If the gadget loses its connection, it carries on with the same recording when it is back. Nothing is lost or doubled.
+3. When the recording stops, the server writes an `.ogg` file (Opus audio, about 10 MB an hour).
+4. It sends the file to the speech-to-text address you chose and saves the answer as a `.md` file next to the audio.
+5. If you switched email on, it sends you the transcript.
+
+A gadget that disappears mid-recording has its recording closed and processed after 10 minutes. A recording cut off by a server restart is recovered from what reached the disk.
+
+## Set it up
+
+You need Python 3.11 or newer.
+
+```sh
+pip install -r requirements.txt
+cp config.example.toml config.toml
+python baktraq_server.py newkey          # prints a key: paste it into config.toml as the gadget's key
+python baktraq_server.py check           # reads config.toml and says what is switched on
+python baktraq_server.py run
+```
+
+Recordings and transcripts go in `data/recordings/`.
+
+### Turning speech into text
+
+Set `[transcribe] url` in `config.toml` to any address that accepts the standard `/audio/transcriptions` form: a speech model running on your own machine, or a service you have an account with. If the address needs a key, put it in the environment variable `BAKTRAQ_TRANSCRIBE_KEY`, not in the file.
+
+Leave the address empty and the server only saves the audio.
+
+If the address is down, the server tries again every minute, 20 times, and keeps the audio either way.
+
+### Email
+
+Fill in `[email]` and set `enabled = true`. The mail password is read from the environment variable `BAKTRAQ_SMTP_PASSWORD`.
+
+### With Docker
+
+```sh
+docker build -t baktraq-server .
+docker run -d --name baktraq -p 8750:8750 -v /path/to/your/folder:/data baktraq-server
+```
+
+Put `config.toml` in that folder. In it, leave `data_dir = "data"`.
+
+## Try it without the gadget
+
+`tools/pretend_gadget.py` plays any Ogg Opus file into the server the way the gadget would.
+
+```sh
+export BAKTRAQ_GADGET_KEY=the-key-from-your-config
+python tools/pretend_gadget.py ws://localhost:8750/record/ speech.ogg --drop
+```
+
+`--drop` hangs up half-way and reconnects, to show that a weak connection does not break a recording.
+
+## Keeping it safe
+
+- **Every gadget has its own key.** A wrong key is turned away before anything is stored. The server refuses to start with the example key or a short one.
+- **Keys and transcripts are never written to the log.** The log holds recording ids, lengths and states only.
+- **`config.toml` holds your keys.** Keep it private and out of any repository.
+- **On your home network** plain `ws://` is fine.
+- **Reachable from the internet?** Put it behind a reverse proxy that adds HTTPS (so the gadget uses `wss://`), and set `host = "127.0.0.1"`. Do not open the port to the internet directly.
+- Limiting which networks a gadget may connect from ("trust this network" in the app) is planned, not built.
+
+## For the phone app
+
+Set `[app] key` and the app can read from the server:
+
+| Address | Gives |
+|---|---|
+| `GET /api/recordings` | the list, newest first, and anything being recorded right now |
+| `GET /api/recordings/<id>` | one recording's details and its transcript |
+| `GET /api/recordings/<id>/audio` | the audio file |
+
+All three need the header `Authorization: Bearer <app key>`. A gadget key does not work here, and the app key cannot record. With no app key set, these addresses are off.
+
+## How the gadget talks to it
+
+The gadget opens a websocket to `/record/` with the header `Authorization: Bearer <gadget key>`.
+
+| Gadget sends | Meaning |
+|---|---|
+| text `{"type":"start","id":"<8 to 32 hex characters>","sample_rate":16000,"frame_ms":60}` | first message, and again after every reconnect, with the same `id` |
+| binary message | one Opus packet |
+| text `{"type":"mark"}` | bookmark this moment |
+| text `{"type":"stop"}` | finish |
+
+| Server answers | Meaning |
+|---|---|
+| `{"type":"recording","id":"...","seconds":N}` | to `start`: N seconds are already held |
+| `{"type":"saved","seconds":N}` | to `stop`: the recording is closed |
+
+## What is tested
+
+`python -m unittest discover -s tests -v` runs 11 tests against a pretend gadget, a pretend speech-to-text service and a pretend mail server, all on the same computer:
+
+- A recording with a dropped connection and a bookmark comes out as one valid Ogg Opus file of the right length, with a transcript and an email.
+- A wrong or missing key is refused. One gadget cannot take over another's recording.
+- A failing speech-to-text address is retried, and given up on after the limit, with the audio kept.
+- With speech-to-text off, the audio is still saved.
+- A gadget that never comes back, and a file left by a restart, are both finished and processed.
+- The example config is refused until its key is replaced; bad configs are refused with a reason.
+
+Also done by hand: the real server was started, a 13-second spoken test file was played through it with `pretend_gadget.py --drop`, and `ffmpeg` decoded the result cleanly at 13.3 seconds.
+
+**Not tested yet:** a real gadget, a real speech-to-text service, a real mail server, the Docker file, and long recordings (hours).

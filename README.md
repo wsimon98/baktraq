@@ -28,6 +28,15 @@ The phone app is also called **baktraq**. It sets the gadget up, keeps it connec
 - [The baktraq app](docs/the-app.md)
 - [Roadmap](docs/roadmap.md)
 
+## In this repository
+
+| Folder | What | State |
+|---|---|---|
+| [flasher/](flasher/) | Puts firmware on the gadget, on Windows or Linux | written; not yet tried on a real gadget |
+| [server/](server/) | The self-hosted receiver | built; tested with a pretend gadget |
+| [firmware/](firmware/) | The gadget firmware | plan only; source comes later |
+| [branding/](branding/) | Icon and logo | |
+
 ## Status
 
-Early. The app and the gadget firmware are being built and tested in private first. There is nothing to install here yet, and these pages describe the plan, not a finished product.
+Early. The app and the gadget firmware are being built and tested in private first. The flasher and the server are here to read and try, but there is no firmware or app to install yet, and the pages under `docs/` describe the plan, not a finished product.

@@ -1,0 +1,43 @@
+# baktraq receiver settings. Copy this file to config.toml and edit the copy.
+# Keep config.toml private: it holds your keys.
+
+[server]
+host = "0.0.0.0"            # "127.0.0.1" if a reverse proxy on this machine sits in front
+port = 8750
+data_dir = "data"           # recordings and transcripts go in data/recordings
+idle_finish_seconds = 600   # a gadget that vanished for this long: its recording is closed and processed
+max_hours = 6               # longest single recording
+keep_audio_days = 0         # delete audio after this many days (transcripts stay); 0 keeps it forever
+
+# One block per gadget. Each gadget gets its own key.
+# Make a key with:  python baktraq_server.py newkey
+[[gadget]]
+name = "pocket"
+key = "CHANGE-ME-run-newkey-and-paste-it-here"
+
+# The phone app reads recordings and transcripts with this key. Leave empty to switch that off.
+[app]
+key = ""
+
+# Turning speech into text: any address that speaks the standard /audio/transcriptions form.
+# A model on your own machine, or a service you have a key for. Leave url empty to only save the audio.
+[transcribe]
+url = ""                              # for example "http://localhost:8000/v1/audio/transcriptions"
+model = "whisper-1"
+language = ""                         # for example "en"; empty lets the model decide
+key_env = "BAKTRAQ_TRANSCRIBE_KEY"    # the key is read from this environment variable, never from this file
+timeout_seconds = 1800
+retry_seconds = 60
+max_tries = 20
+
+# Optional: email each transcript.
+[email]
+enabled = false
+host = ""
+port = 587
+starttls = true
+user = ""
+password_env = "BAKTRAQ_SMTP_PASSWORD"   # read from this environment variable
+from = ""
+to = ""
+attach_audio = false                     # attach the recording too (only when under 20 MB)

@@ -1,0 +1,361 @@
+"""End-to-end tests for the receiver with a pretend gadget, a pretend transcription service and a pretend mail server.
+Everything runs on this computer on throwaway ports.
+
+Run from the server folder:  python -m unittest discover -s tests -v
+"""
+import asyncio
+import json
+import os
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from aiohttp import ClientSession, WSServerHandshakeError, web
+from aiohttp.test_utils import TestServer
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import baktraq_server as bs  # noqa: E402
+
+GADGET_KEY = "test-gadget-key-0123456789abcdef"
+OTHER_KEY = "test-second-key-fedcba9876543210"
+APP_KEY = "test-app-key-00112233445566778899"
+PACKET = bytes([0x58]) + b"\x00" * 20     # Opus: wideband speech, one 60 ms frame
+PACKET_SECONDS = 0.06
+
+
+def read_ogg(path):
+    """Check every page's checksum; return (packets, last granule position, last page's flags)."""
+    data, i, packets, current, granule, flags, seq = Path(path).read_bytes(), 0, [], b"", 0, 0, 0
+    while i < len(data):
+        assert data[i:i + 4] == b"OggS", "bad page start at %d" % i
+        _, flags, granule, _, page_seq, crc, nseg = struct.unpack("<BBqIIIB", data[i + 4:i + 27])
+        assert page_seq == seq, "pages out of order"
+        seq += 1
+        lacing = data[i + 27:i + 27 + nseg]
+        end = i + 27 + nseg + sum(lacing)
+        page = data[i:end]
+        assert bs.ogg_crc(page[:22] + b"\0\0\0\0" + page[26:]) == crc, "bad checksum on page %d" % page_seq
+        j = i + 27 + nseg
+        for size in lacing:
+            current += data[j:j + size]
+            j += size
+            if size < 255:
+                packets.append(current)
+                current = b""
+        i = end
+    return packets, granule, flags
+
+
+class FakeMail:
+    """Just enough SMTP to accept one message."""
+
+    def __init__(self):
+        self.messages = []
+
+    async def handle(self, reader, writer):
+        writer.write(b"220 test\r\n")
+        data_mode, body = False, []
+        while True:
+            line = await reader.readline()
+            if not line:
+                break
+            if data_mode:
+                if line == b".\r\n":
+                    self.messages.append(b"".join(body).decode("utf-8", "replace"))
+                    data_mode, body = False, []
+                    writer.write(b"250 ok\r\n")
+                else:
+                    body.append(line)
+                continue
+            word = line[:4].upper()
+            if word == b"DATA":
+                data_mode = True
+                writer.write(b"354 go\r\n")
+            elif word == b"QUIT":
+                writer.write(b"221 bye\r\n")
+                await writer.drain()
+                break
+            elif word in (b"EHLO", b"HELO"):
+                writer.write(b"250 test\r\n")
+            else:
+                writer.write(b"250 ok\r\n")
+            await writer.drain()
+        writer.close()
+
+
+class ReceiverTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.heard = []                   # what the pretend transcription service was sent
+        self.fail_first = 0
+
+        async def transcriptions(request):
+            form = await request.post()
+            self.heard.append({"auth": request.headers.get("Authorization", ""), "model": form.get("model"),
+                               "language": form.get("language"), "bytes": len(form["file"].file.read()),
+                               "name": form["file"].filename})
+            if self.fail_first > 0:
+                self.fail_first -= 1
+                return web.Response(status=503)
+            return web.json_response({"text": "Hello from the test transcript."})
+
+        fake = web.Application()
+        fake.router.add_post("/v1/audio/transcriptions", transcriptions)
+        self.fake = TestServer(fake)
+        await self.fake.start_server()
+        self.mail = FakeMail()
+        self.mail_server = await asyncio.start_server(self.mail.handle, "127.0.0.1", 0)
+        self.client = ClientSession()
+        self.server = None
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        if self.server:
+            await self.server.close()
+        await self.fake.close()
+        self.mail_server.close()
+        await self.mail_server.wait_closed()
+        self.tmp.cleanup()
+
+    async def start(self, transcribe=True, email=False, app_key=APP_KEY, extra=""):
+        cfg_path = Path(self.tmp.name) / "config.toml"
+        cfg_path.write_text("""
+[server]
+data_dir = "data"
+idle_finish_seconds = 1
+[[gadget]]
+name = "pocket"
+key = "%s"
+[[gadget]]
+name = "second"
+key = "%s"
+[app]
+key = "%s"
+[transcribe]
+url = "%s"
+model = "test-model"
+language = "en"
+retry_seconds = 0.3
+%s
+[email]
+enabled = %s
+host = "127.0.0.1"
+port = %d
+starttls = false
+from = "recorder@example.com"
+to = "me@example.com"
+""" % (GADGET_KEY, OTHER_KEY, app_key, str(self.fake.make_url("/v1/audio/transcriptions")) if transcribe else "", extra,
+       "true" if email else "false", self.mail_server.sockets[0].getsockname()[1]), encoding="utf-8")
+        self.cfg = bs.load_config(cfg_path)
+        self.server = TestServer(bs.make_app(self.cfg))
+        await self.server.start_server()
+        self.folder = Path(self.cfg["server"]["data_dir"]) / "recordings"
+
+    def ws(self, key=GADGET_KEY):
+        return self.client.ws_connect(self.server.make_url("/record/"), headers={"Authorization": "Bearer " + key})
+
+    async def wait_for(self, check, seconds=8):
+        for _ in range(int(seconds / 0.05)):
+            if check():
+                return
+            await asyncio.sleep(0.05)
+        self.fail("timed out waiting")
+
+    def metas(self):
+        return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(self.folder.glob("*.json"))]
+
+    async def record(self, rid="aabbccdd0011", packets=100, key=GADGET_KEY):
+        async with self.ws(key) as ws:
+            await ws.send_json({"type": "start", "id": rid, "sample_rate": 16000, "frame_ms": 60})
+            await ws.receive_json(timeout=5)
+            for _ in range(packets):
+                await ws.send_bytes(PACKET)
+            await ws.send_json({"type": "stop"})
+            return await ws.receive_json(timeout=5)
+
+    async def test_whole_path_with_a_dropped_connection(self):
+        os.environ["BAKTRAQ_TRANSCRIBE_KEY"] = "test-transcribe-key"
+        self.addCleanup(os.environ.pop, "BAKTRAQ_TRANSCRIBE_KEY", None)
+        await self.start(email=True)
+        rid = "0123456789ab"
+        async with self.ws() as ws:
+            await ws.send_json({"type": "start", "id": rid, "sample_rate": 16000, "frame_ms": 60})
+            self.assertEqual(await ws.receive_json(timeout=5), {"type": "recording", "id": rid, "seconds": 0})
+            for _ in range(100):
+                await ws.send_bytes(PACKET)
+            await ws.send_json({"type": "mark"})
+            await asyncio.sleep(0.2)
+        # the connection is gone; the gadget comes back with the same id
+        async with self.ws() as ws:
+            await ws.send_json({"type": "start", "id": rid, "sample_rate": 16000, "frame_ms": 60})
+            self.assertEqual(await ws.receive_json(timeout=5), {"type": "recording", "id": rid, "seconds": 6})
+            for _ in range(100):
+                await ws.send_bytes(PACKET)
+            await ws.send_json({"type": "stop"})
+            self.assertEqual(await ws.receive_json(timeout=5), {"type": "saved", "seconds": 12})
+
+        audio = next(self.folder.glob("*_%s.ogg" % rid))
+        packets, granule, flags = read_ogg(audio)
+        self.assertTrue(packets[0].startswith(b"OpusHead"))
+        self.assertEqual(struct.unpack("<I", packets[0][12:16])[0], 16000)
+        self.assertEqual(packets[1], b"OpusTags" + struct.pack("<I", 7) + b"baktraq" + struct.pack("<I", 0))
+        self.assertEqual(len(packets) - 2, 200)
+        self.assertEqual(granule, 200 * 2880)
+        self.assertEqual(flags & 4, 4, "the last page is marked as the end")
+
+        await self.wait_for(lambda: self.metas() and self.metas()[0].get("emailed"))
+        meta = self.metas()[0]
+        self.assertEqual((meta["status"], meta["gadget"], meta["seconds"], meta["marks"]), ("transcribed", "pocket", 12, [6]))
+        self.assertEqual(self.heard, [{"auth": "Bearer test-transcribe-key", "model": "test-model", "language": "en",
+                                       "bytes": audio.stat().st_size, "name": audio.name}])
+        text = audio.with_suffix(".md").read_text(encoding="utf-8")
+        self.assertIn("Hello from the test transcript.", text)
+        self.assertIn("- Length: 0:12", text)
+        self.assertIn("- Bookmarks: 0:06", text)
+        self.assertEqual(len(self.mail.messages), 1)
+        self.assertIn("Hello from the test transcript.", self.mail.messages[0])
+        self.assertIn("To: me@example.com", self.mail.messages[0])
+
+        # the phone app's API
+        url = self.server.make_url("/api/recordings")
+        async with self.client.get(url) as r:
+            self.assertEqual(r.status, 401)
+        async with self.client.get(url, headers={"Authorization": "Bearer " + GADGET_KEY}) as r:
+            self.assertEqual(r.status, 401, "a gadget key does not open the app API")
+        app = {"Authorization": "Bearer " + APP_KEY}
+        async with self.client.get(url, headers=app) as r:
+            listing = await r.json()
+        self.assertEqual(listing["recordings"][0]["id"], rid)
+        self.assertEqual(listing["recordings"][0]["bookmarks"], [6])
+        self.assertTrue(listing["recordings"][0]["has_transcript"])
+        async with self.client.get(self.server.make_url("/api/recordings/" + rid), headers=app) as r:
+            self.assertIn("Hello from the test transcript.", (await r.json())["transcript_markdown"])
+        async with self.client.get(self.server.make_url("/api/recordings/" + rid + "/audio"), headers=app) as r:
+            self.assertEqual(await r.read(), audio.read_bytes())
+        async with self.client.get(self.server.make_url("/api/recordings/..%2f..%2fconfig"), headers=app) as r:
+            self.assertEqual(r.status, 404)
+
+    async def test_wrong_or_missing_key_is_turned_away(self):
+        await self.start()
+        for headers in ({}, {"Authorization": "Bearer nope"}, {"Authorization": "Bearer " + APP_KEY}):
+            with self.assertRaises(WSServerHandshakeError) as caught:
+                await self.client.ws_connect(self.server.make_url("/record/"), headers=headers)
+            self.assertEqual(caught.exception.status, 401)
+        self.assertEqual(list(self.folder.glob("*")), [])
+
+    async def test_one_gadget_cannot_take_over_anothers_recording(self):
+        await self.start()
+        rid = "feedfacecafe"
+        async with self.ws(GADGET_KEY) as first:
+            await first.send_json({"type": "start", "id": rid})
+            await first.receive_json(timeout=5)
+            for _ in range(50):
+                await first.send_bytes(PACKET)
+            async with self.ws(OTHER_KEY) as second:
+                await second.send_json({"type": "start", "id": rid})
+                msg = await second.receive(timeout=5)
+                self.assertNotEqual(getattr(msg, "data", None) and "recording" in str(msg.data), True)
+            await first.send_json({"type": "stop"})
+            self.assertEqual((await first.receive_json(timeout=5))["seconds"], 3)
+
+    async def test_too_short_is_dropped_and_bad_id_refused(self):
+        await self.start()
+        self.assertEqual((await self.record(packets=10))["seconds"], 0)
+        await asyncio.sleep(0.2)
+        self.assertEqual(list(self.folder.glob("*")), [])
+        async with self.ws() as ws:
+            await ws.send_json({"type": "start", "id": "../../etc"})
+            msg = await ws.receive(timeout=5)
+            self.assertFalse(isinstance(msg.data, str) and "recording" in msg.data)
+        self.assertEqual(list(self.folder.glob("*")), [])
+
+    async def test_transcription_is_retried_until_it_works(self):
+        self.fail_first = 2
+        await self.start()
+        await self.record(packets=50)
+        await self.wait_for(lambda: self.metas() and self.metas()[0]["status"] == "transcribed")
+        self.assertEqual(len(self.heard), 3)
+        self.assertEqual(self.metas()[0]["tries"], 2)
+
+    async def test_gives_up_after_max_tries(self):
+        self.fail_first = 99
+        await self.start(extra="max_tries = 2")
+        await self.record(packets=50)
+        await self.wait_for(lambda: self.metas() and self.metas()[0]["status"] == "failed")
+        await asyncio.sleep(0.8)
+        self.assertEqual(len(self.heard), 2)
+        self.assertFalse(list(self.folder.glob("*.md")))
+        self.assertTrue(list(self.folder.glob("*.ogg")), "the audio is kept")
+
+    async def test_without_transcription_the_recording_is_still_saved(self):
+        await self.start(transcribe=False, app_key="")
+        await self.record(packets=50)
+        await self.wait_for(lambda: self.metas() and self.metas()[0]["status"] == "saved")
+        self.assertEqual(self.heard, [])
+        async with self.client.get(self.server.make_url("/api/recordings")) as r:
+            self.assertEqual(r.status, 404, "no app key set means the API is off")
+
+    async def test_gadget_that_never_comes_back_is_finished_and_restart_leftovers_recovered(self):
+        await self.start()
+        async with self.ws() as ws:
+            await ws.send_json({"type": "start", "id": "abcdef012345"})
+            await ws.receive_json(timeout=5)
+            for _ in range(100):
+                await ws.send_bytes(PACKET)
+            await asyncio.sleep(0.2)
+        # a file a restart left behind: audio on disk, no notes
+        orphan = self.folder / "2026-01-01_120000_0a0b0c0d0e0f.ogg"
+        ogg = bs.OggOpus(orphan, 16000)
+        for _ in range(100):
+            ogg.write(PACKET)
+        ogg.f.close()                     # cut off: the last few packets never reached the disk
+        old = orphan.stat().st_mtime - 5
+        os.utime(orphan, (old, old))
+        self.assertAlmostEqual(bs.ogg_seconds(orphan), 5.76, places=2)
+        await self.wait_for(lambda: len([m for m in self.metas() if m["status"] == "transcribed"]) == 2, seconds=12)
+        by_id = {m["id"]: m for m in self.metas()}
+        self.assertEqual(by_id["abcdef012345"]["seconds"], 6)
+        self.assertEqual((by_id["0a0b0c0d0e0f"]["seconds"], by_id["0a0b0c0d0e0f"]["gadget"]), (5, "unknown"))
+
+
+class ConfigTests(unittest.TestCase):
+    def load(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            path.write_text(text, encoding="utf-8")
+            return bs.load_config(path)
+
+    def test_example_config_is_refused_until_keys_are_set(self):
+        example = (Path(__file__).resolve().parents[1] / "config.example.toml").read_text(encoding="utf-8")
+        with self.assertRaises(bs.ConfigError):
+            self.load(example)
+        fixed = example.replace("CHANGE-ME-run-newkey-and-paste-it-here", GADGET_KEY)
+        cfg = self.load(fixed)
+        self.assertEqual(list(cfg["gadgets"]), ["pocket"])
+        self.assertEqual(cfg["server"]["port"], 8750)
+        self.assertFalse(cfg["email"]["enabled"])
+        described = "\n".join(bs.describe(cfg))
+        self.assertNotIn(GADGET_KEY, described)
+
+    def test_bad_configs(self):
+        for text in ("", '[[gadget]]\nname="a"\nkey="short"\n',
+                     '[[gadget]]\nname="a"\nkey="%s"\n[[gadget]]\nname="b"\nkey="%s"\n' % (GADGET_KEY, GADGET_KEY),
+                     '[[gadget]]\nname="a"\nkey="%s"\n[app]\nkey="%s"\n' % (GADGET_KEY, GADGET_KEY),
+                     '[[gadget]]\nname="a"\nkey="%s"\n[email]\nenabled=true\n' % GADGET_KEY,
+                     '[[gadget]]\nname="bad name!"\nkey="%s"\n' % GADGET_KEY):
+            with self.assertRaises(bs.ConfigError, msg=text):
+                self.load(text)
+
+    def test_packet_lengths(self):
+        self.assertEqual(bs.opus_samples_48k(bytes([0x58])), 2880)        # wideband speech, 60 ms
+        self.assertEqual(bs.opus_samples_48k(bytes([0x48])), 960)         # wideband speech, 20 ms
+        self.assertEqual(bs.opus_samples_48k(bytes([0x49, 0])), 1920)     # two 20 ms frames
+        self.assertEqual(bs.opus_samples_48k(bytes([0xFB, 3])), 2880)     # three 20 ms frames
+        self.assertEqual(bs.opus_samples_48k(b""), 0)
+        self.assertEqual(bs.clock(3725), "1:02:05")
+
+
+if __name__ == "__main__":
+    unittest.main()
