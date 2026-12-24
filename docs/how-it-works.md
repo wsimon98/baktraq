@@ -1,0 +1,56 @@
+# How it works
+
+This page describes the plan. Details will change as it is built.
+
+## The gadget
+
+- **Hardware:** an ESP32-S3 pocket device with a microphone, a speaker, a small screen, a battery and two buttons.
+- **Firmware:** built on the open-source [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) voice firmware, with a recorder added.
+- **Audio:** speech is compressed on the gadget (Opus), so an hour of talking is only about 10 MB.
+
+### Recording
+
+1. Hold the side button. The screen shows `REC` and a running time.
+2. The gadget streams the audio over Wi-Fi as it records.
+3. If the connection drops, it keeps the audio in memory and sends it when the connection comes back, so a weak signal does not put a hole in the recording.
+4. Tap the button for a bookmark. Hold it again to stop.
+
+Planned next: saving to the gadget's spare storage when there is no Wi-Fi at all (about 45 minutes), then sending it later.
+
+### Getting on Wi-Fi
+
+The gadget remembers several networks. To add one, it opens its own small set-up hotspot, and the baktraq app joins it and hands over the network name and password. A typical day away from home: turn on the phone's hotspot, and the gadget uses that.
+
+## Where a recording goes
+
+The gadget sends audio to a **receiver**. There are two kinds.
+
+| Receiver | Good for | What happens |
+|---|---|---|
+| **The baktraq app** | Most people | The phone receives the audio and transcribes it on the phone. |
+| **Your own server** | People who self-host | The server stores the audio, transcribes it, writes a title and summary, and passes the transcript on. |
+
+## Turning speech into text
+
+- **On the phone:** an on-device speech model, so nothing leaves the phone.
+- **On your own server:** whichever speech model you run there.
+- **A service you pick:** any provider with a standard `/audio/transcriptions` address, using your own key.
+
+If the phone has already made a transcript, it can send that along with the audio so the server does not have to do the work twice.
+
+## Where the transcript ends up
+
+- In the app, with search, speakers, bookmarks and a summary.
+- On your own server, which can forward it by email or as a PDF to an e-ink notebook.
+
+## Away from home, safely
+
+A self-hosted server should not accept audio from just anywhere. The plan:
+
+- Every gadget has its own secret key.
+- The server only listens to the gadget from networks it trusts.
+- When you are somewhere new, the app proves which network the phone is on and asks the server to trust it for a couple of hours. The gadget, on the same network, is then let in.
+
+## Flashing the gadget
+
+The firmware will be offered as ready-made files with a simple flashing tool for Windows and Linux, plus the source for people who want to build it themselves. You will not need a developer set-up to install it.
