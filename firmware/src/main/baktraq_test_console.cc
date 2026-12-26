@@ -18,6 +18,8 @@
 #include "baktraq_find.h"
 #include "baktraq_recorder.h"
 #include "baktraq_screen.h"
+#include "board.h"
+#include "wifi_board.h"
 #include "baktraq_store.h"
 
 #define TAG "BaktraqTest"
@@ -51,6 +53,13 @@ void StartBaktraqTestConsole() {
             } else if (c == 'y') {
                 ESP_LOGI(TAG, "triple tap");
                 app.BaktraqReplay();
+            } else if (c == 'w') {
+                // Four taps: Wi-Fi set-up. The gadget leaves its Wi-Fi for this; restart it to get back.
+                ESP_LOGI(TAG, "four taps");
+                if (!app.IsRecording()) {
+                    app.SetDeviceState(kDeviceStateWifiConfiguring);
+                    static_cast<WifiBoard&>(Board::GetInstance()).EnterWifiConfigMode();
+                }
             } else if (c == 'F') {
                 // Fills the storage with stretches of a made-up loop, to try "the oldest makes room" without
                 // waiting an hour. Delete it afterwards with d: it is not audio.
@@ -112,6 +121,6 @@ void StartBaktraqTestConsole() {
             }
         }
     }, "baktraq_test", 4096, nullptr, 1, nullptr);
-    ESP_LOGI(TAG, "Test console ready: r hold, k tap, l double tap, y triple tap, s state, u send, d delete, F fill, p screen");
+    ESP_LOGI(TAG, "Test console ready: r hold, k tap, l double tap, y triple tap, w four taps, s state, u send, d delete, F fill, p screen");
 }
 #endif

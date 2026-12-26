@@ -7,7 +7,8 @@
 //   Recording:  a red frame that breathes, the icon small at the top, the running time large, and one line that
 //               says where the audio is going.
 //   Loop:       the same in amber, breathing slowly, with LOOP in the line.
-//   Hidden:     the base firmware's screens show (Wi-Fi set-up, talking to an assistant, updating).
+//   Set-up:     the icon, "Wi-Fi set-up", and the name of the gadget's own network to join from a phone.
+//   Hidden:     the base firmware's screens show (talking to an assistant, updating).
 //
 // Every call is safe from any task and before the screen exists.
 
@@ -33,13 +34,15 @@ public:
     void ShowRecording(int seconds, Where where);
     void ShowLoop(int seconds, Where where);              // like recording, in amber, and it says LOOP
     void SetDark(bool dark);                              // the backlight is off: nothing needs to move
+    // Wi-Fi set-up. Null keeps what was said before, so the look can be shown before the name is known.
+    void ShowSetup(const char* hotspot, const char* address);
     void Hide();
     void Toast(const char* text, int duration_ms);        // a short message over the bottom line
     // For bench testing: what the baktraq layer draws right now, as 16-bit pixels (RGB565), row by row.
     bool Snapshot(std::vector<uint8_t>& pixels, int& width, int& height);
 
 private:
-    enum class Look { kHidden, kLogo, kRecording };
+    enum class Look { kHidden, kLogo, kRecording, kSetup };
     BaktraqScreen() = default;
     void Apply(Look look);
     void Tick();
@@ -54,6 +57,10 @@ private:
     _lv_obj_t* line_ = nullptr;
     _lv_obj_t* corner_ = nullptr;
     _lv_obj_t* toast_ = nullptr;
+    _lv_obj_t* setup_title_ = nullptr;
+    _lv_obj_t* setup_hint_ = nullptr;
+    _lv_obj_t* setup_name_ = nullptr;
+    std::string setup_address_;
     _lv_timer_t* tick_ = nullptr;
     int phase_ms_ = 0;
     int toast_left_ms_ = 0;

@@ -26,6 +26,7 @@ Nothing here is promised by a date. It is the order things are being built in.
 - [x] Chimes on the gadget, and the phone setting how loud it is. The setting arrives; nobody has heard the chimes yet
 - [x] Playing the last half minute on the gadget's speaker. Not yet listened to
 - [x] One line about consent when the app is first opened
+- [x] The gadget's Wi-Fi set-up in the app's look: the page a phone gets, and the gadget's own screen. The page was looked at in a browser; neither has been seen from a real gadget yet
 - [ ] Loop battery life, measured
 - [ ] Sending to the phone over Bluetooth, with no Wi-Fi at all (a live microphone link without a network)
 - [ ] The whole set-up from the app, tried by hand: hotspot page, Wi-Fi, "this phone" as the receiver

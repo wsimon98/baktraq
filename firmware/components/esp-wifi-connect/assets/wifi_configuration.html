@@ -1,47 +1,49 @@
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Network Configuration</title>
+    <title>baktraq Wi-Fi set-up</title>
     <meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="referrer no-referrer">
     <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
     <style type="text/css">
         /* ========== Design Tokens ========== */
         :root {
-            --accent: #2563eb;
-            --accent-hover: #1d4ed8;
-            --accent-soft: rgba(37, 99, 235, 0.10);
-            --bg-grad-1: #eef2ff;
-            --bg-grad-2: #e0f2fe;
+            --bg: #ffffff;
+            --accent: #050b1f;
+            --accent-hover: #1b2240;
+            --accent-soft: rgba(5, 11, 31, 0.07);
+            --on-accent: #ffffff;
+            --red: #ff5148;
+            --red-text: #c8251c;
             --surface: #ffffff;
-            --surface-muted: #f5f7fb;
-            --border: #e2e8f0;
-            --border-strong: #cbd5e1;
-            --text: #0f172a;
-            --text-muted: #64748b;
-            --danger: #dc2626;
-            --success: #16a34a;
+            --surface-muted: #f3f4f8;
+            --border: #e3e5ec;
+            --border-strong: #c5c9d6;
+            --text: #050b1f;
+            --text-muted: #4a5068;
+            --danger: #c8251c;
+            --success: #050b1f;
             --radius: 14px;
-            --radius-sm: 10px;
-            --shadow: 0 10px 30px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
+            --radius-sm: 12px;
+            --shadow: none;
         }
 
         @media (prefers-color-scheme: dark) {
             :root {
-                --accent: #60a5fa;
-                --accent-hover: #93c5fd;
-                --accent-soft: rgba(96, 165, 250, 0.16);
-                --bg-grad-1: #0b1220;
-                --bg-grad-2: #111827;
-                --surface: #1e293b;
-                --surface-muted: #18233a;
-                --border: #334155;
-                --border-strong: #475569;
-                --text: #e2e8f0;
-                --text-muted: #94a3b8;
-                --danger: #f87171;
-                --success: #4ade80;
-                --shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+                --bg: #050b1f;
+                --accent: #ffffff;
+                --accent-hover: #e3e5ec;
+                --accent-soft: rgba(255, 255, 255, 0.10);
+                --on-accent: #050b1f;
+                --red-text: #ff5148;
+                --surface: #050b1f;
+                --surface-muted: #0e1530;
+                --border: #232a44;
+                --border-strong: #3b4467;
+                --text: #ffffff;
+                --text-muted: #b6bacb;
+                --danger: #ff5148;
+                --success: #ffffff;
             }
         }
 
@@ -429,6 +431,37 @@
         @keyframes spin {
             to { transform: rotate(360deg); }
         }
+
+        /* ========== baktraq look: the app's colours, flat, the logo ========== */
+        body { background: var(--bg); padding: 20px 20px 40px; }
+        .app-header { margin: 0 0 18px; gap: 12px; }
+        .bk-logo { width: 44px; height: 44px; flex: none; }
+        .bk-b { fill: var(--text); }
+        .bk-ring { fill: var(--bg); }
+        .bk-name { font-size: 22px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.1; }
+        .bk-sub { font-size: 13px; color: var(--text-muted); margin-top: 2px; }
+        .card { background: transparent; border: none; border-radius: 0; overflow: visible; }
+        h3 { font-size: 13px; letter-spacing: 0.04em; }
+        .tabs { gap: 0; padding: 0; background: transparent; border-bottom: 1px solid var(--border); }
+        .tab { border-radius: 0; padding: 12px 8px; font-size: 15px; box-shadow: none; }
+        .tab.active { background: transparent; color: var(--red-text); box-shadow: inset 0 -3px 0 var(--red); }
+        .tab-content { padding: 22px 0 0; background: transparent; }
+        input[type="text"], input[type="password"], select { border-color: transparent; padding: 13px 14px; font-size: 16px; }
+        input[type="text"]:focus, input[type="password"]:focus, select:focus { border-color: var(--text); background: var(--surface-muted); }
+        input[type="submit"] { background: var(--accent); color: var(--on-accent); border-radius: 999px; padding: 15px; font-size: 16px; }
+        input[type="submit"]:disabled { background: var(--border-strong); color: var(--surface); }
+        .language-switch select { background-color: transparent; border-color: var(--border); padding: 7px 30px 7px 10px; font-size: 13px; }
+        #saved_list li { border-color: transparent; padding: 8px 8px 8px 14px; font-size: 15px; }
+        #saved_list li button { color: var(--text-muted); display: inline-flex; padding: 7px; }
+        #saved_list li button svg { width: 18px; height: 18px; }
+        #ap_list a { border-color: transparent; padding: 13px 14px; font-size: 15px; }
+        #ap_list a:hover, #ap_list a:active { border-color: var(--text); background: var(--surface-muted); }
+        #ap_list .ap-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+        #ap_list .ap-meta { display: inline-flex; align-items: center; gap: 8px; flex: none; color: var(--text-muted); }
+        #ap_list .ap-meta svg { display: block; }
+        .switch-row { border-color: transparent; }
+        .toast { background: var(--accent); color: var(--on-accent); border-radius: 999px; }
+        .loading-overlay { background: rgba(5, 11, 31, 0.72); }
     </style>
 </head>
 <body>
@@ -446,14 +479,18 @@
     <div class="page">
     <!-- Header -->
     <header class="app-header">
-        <span class="logo" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M5 12.55a11 11 0 0 1 14.08 0"/>
-                <path d="M1.42 9a16 16 0 0 1 21.16 0"/>
-                <path d="M8.53 16.11a6 6 0 0 1 6.95 0"/>
-                <line x1="12" y1="20" x2="12.01" y2="20"/>
-            </svg>
-        </span>
+        <svg class="bk-logo" viewBox="0 0 1024 1024" aria-hidden="true">
+            <g transform="translate(-115 -111)">
+                <path class="bk-b" d="M366 739V320.5a80.5 80.5 0 0 1 161 0V739z"/>
+                <circle class="bk-b" cx="631" cy="739" r="265"/>
+                <circle class="bk-ring" cx="628" cy="736" r="118"/>
+                <circle fill="#ff5148" cx="628" cy="735" r="66"/>
+            </g>
+        </svg>
+        <div>
+            <div class="bk-name">baktraq</div>
+            <div class="bk-sub">Wi-Fi set-up</div>
+        </div>
         <!-- Language switcher -->
         <div class="language-switch">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -507,8 +544,8 @@
     <div class="card">
     <!-- Tabs -->
     <div class="tabs">
-        <div class="tab active" onclick="switchTab('wifi')" data-lang="wifi_tab">Wi-Fi Config</div>
-        <div class="tab" onclick="switchTab('advanced')" data-lang="advanced_tab">Advanced</div>
+        <div class="tab active" onclick="switchTab('wifi')" data-lang="wifi_tab">Wi-Fi</div>
+        <div class="tab" onclick="switchTab('advanced')" data-lang="advanced_tab">Receiver</div>
     </div>
 
     <!-- Wi-Fi Configuration Tab -->
@@ -527,7 +564,7 @@
             <p class="error" id="error"></p>
             <form action="/submit" method="post" onsubmit="submitForm(event)">
                 <p>
-                    <label for="ssid">SSID:</label>
+                    <label for="ssid">Wi-Fi name:</label>
                     <input type="text" id="ssid" name="ssid" required readonly>
                 </p>
                 <p>
@@ -550,7 +587,7 @@
                 
                 <!-- baktraq: where recordings go -->
                 <div style="margin-bottom: 16px;">
-                    <label for="rec_url">Receiver address (the baktraq app shows it, or your server):</label>
+                    <label for="rec_url">Where recordings go: <b>auto</b> finds the baktraq app, or type an address:</label>
                     <input type="text" id="rec_url" name="rec_url" placeholder="ws://192.168.1.50:8750/record/" autocapitalize="off" autocomplete="off">
                 </div>
                 <div style="margin-bottom: 16px;">
@@ -571,7 +608,7 @@
 
                 <!-- Max TX Power -->
                 <p class="field-inline">
-                    <label for="max_tx_power" data-lang="max_tx_power" style="white-space: nowrap;">Wi-Fi Max TX Power:</label>
+                    <label for="max_tx_power" data-lang="max_tx_power" style="white-space: nowrap;">Wi-Fi signal power:</label>
                     <select id="max_tx_power" name="max_tx_power">
                         <option value="8">2 dBm</option>
                         <option value="20">5 dBm</option>
@@ -590,7 +627,7 @@
                 <!-- Remember BSSID -->
                 <div class="switch-row">
                     <label for="remember_bssid">
-                        <span data-lang="remember_bssid">Remember BSSID when connecting to Wi-Fi</span>
+                        <span data-lang="remember_bssid">Always use the same access point</span>
                     </label>
                     <input type="checkbox" id="remember_bssid" name="remember_bssid">
                 </div>
@@ -755,23 +792,23 @@
                 config_success: 'Η διαμόρφωση ολοκληρώθηκε με επιτυχία!'
             },
             'en-US': {
-                title: 'Network Configuration',
+                title: 'baktraq Wi-Fi set-up',
                 saved_wifi: 'Saved Wi-Fi',
                 new_wifi: 'New Wi-Fi',
                 password: 'Password:',
                 connect: 'Connect',
                 connecting: 'Connecting...',
-                select_wifi: 'Select a 2.4G Wi-Fi from the list below:',
-                select_wifi_5g: 'Select a Wi-Fi from the list below:',
-                scanning: 'Scanning...',
-                wifi_tab: 'Wi-Fi Config',
-                advanced_tab: 'Advanced',
+                select_wifi: 'Pick your Wi-Fi (2.4 GHz):',
+                select_wifi_5g: 'Pick your Wi-Fi:',
+                scanning: 'Looking for Wi-Fi...',
+                wifi_tab: 'Wi-Fi',
+                advanced_tab: 'Receiver',
                 ota_url: 'Custom OTA URL:',
-                max_tx_power: 'Wi-Fi Max TX Power:',
-                remember_bssid: 'Remember BSSID when connecting to Wi-Fi',
+                max_tx_power: 'Wi-Fi signal power:',
+                remember_bssid: 'Always use the same access point',
                 sleep_mode: 'Enable Sleep Mode',
                 save: 'Save',
-                config_success: 'Configuration successful!'
+                config_success: 'Saved. The gadget is joining your Wi-Fi.'
             },
             'es-ES': {
                 title: 'Configuración de red',
@@ -1499,11 +1536,11 @@
                 // Only add priority and delete buttons after the first item
                 if (index > 0) {
                     html += ` <span>
-                        <button type="button" onclick="setDefaultItem(this, ${index})">⬆️</button>
-                        <button type="button" onclick="deleteItem(this, ${index})">❌</button>
+                        <button type="button" onclick="setDefaultItem(this, ${index})" aria-label="Use first"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>
+                        <button type="button" onclick="deleteItem(this, ${index})" aria-label="Forget"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
                     </span>`;
                 } else {
-                    html += ` <span><button type="button" onclick="deleteItem(this, ${index})">❌</button></span>`;
+                    html += ` <span><button type="button" onclick="deleteItem(this, ${index})" aria-label="Forget"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></span>`;
                 }
                 
                 li.innerHTML = html;
@@ -1552,6 +1589,19 @@
         /**
          * Load available Wi-Fi networks
          */
+        const LOCK_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-label="needs a password"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+
+        /** Four bars for the signal strength. */
+        function signalIcon(rssi) {
+            const level = rssi >= -55 ? 4 : rssi >= -67 ? 3 : rssi >= -78 ? 2 : 1;
+            let bars = '';
+            for (let i = 0; i < 4; i++) {
+                const h = 5 + i * 4;
+                bars += '<rect x="' + (1 + i * 6) + '" y="' + (18 - h) + '" width="4" height="' + h + '" rx="1" opacity="' + (i < level ? 1 : 0.25) + '"/>';
+            }
+            return '<svg viewBox="0 0 24 19" width="19" height="15" fill="currentColor" aria-label="' + rssi + ' dBm">' + bars + '</svg>';
+        }
+
         function loadAPList() {
             if (button.disabled) {
                 return;
@@ -1582,14 +1632,14 @@
                     data.aps.forEach(ap => {
                         const link = document.createElement('a');
                         link.href = '#';
-                        link.textContent = ap.ssid + ' (' + ap.rssi + ' dBm)';
-                        
-                        // Add lock icon for secured networks
-                        if (ap.authmode === 0) {
-                            link.textContent += ' 🌐';
-                        } else {
-                            link.textContent += ' 🔒';
-                        }
+                        const name = document.createElement('span');
+                        name.className = 'ap-name';
+                        name.textContent = ap.ssid;
+                        const meta = document.createElement('span');
+                        meta.className = 'ap-meta';
+                        meta.innerHTML = (ap.authmode === 0 ? '' : LOCK_ICON) + signalIcon(ap.rssi);
+                        link.appendChild(name);
+                        link.appendChild(meta);
                         
                         link.addEventListener('click', event => {
                             event.preventDefault();

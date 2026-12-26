@@ -1,30 +1,24 @@
 <!DOCTYPE html>
 <html>
 <head>
-    <title>WiFi Configuration</title>
+    <title>baktraq Wi-Fi set-up</title>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
     <style>
         :root {
-            --bg-grad-1: #eef2ff;
-            --bg-grad-2: #e0f2fe;
-            --surface: #ffffff;
-            --border: #e2e8f0;
-            --text: #0f172a;
-            --text-muted: #64748b;
-            --success: #16a34a;
-            --shadow: 0 10px 30px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
+            --bg: #ffffff;
+            --surface: #f3f4f8;
+            --text: #050b1f;
+            --text-muted: #4a5068;
+            --success: #050b1f;
         }
         @media (prefers-color-scheme: dark) {
             :root {
-                --bg-grad-1: #0b1220;
-                --bg-grad-2: #111827;
-                --surface: #1e293b;
-                --border: #334155;
-                --text: #e2e8f0;
-                --text-muted: #94a3b8;
-                --success: #4ade80;
-                --shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+                --bg: #050b1f;
+                --surface: #0e1530;
+                --text: #ffffff;
+                --text-muted: #b6bacb;
+                --success: #ffffff;
             }
         }
 
@@ -35,7 +29,7 @@
             overflow: hidden;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
             color: var(--text);
-            background: linear-gradient(160deg, var(--bg-grad-1), var(--bg-grad-2));
+            background: var(--bg);
         }
 
         .container {
@@ -53,17 +47,18 @@
             flex-direction: column;
             align-items: center;
             background: var(--surface);
-            border: 1px solid var(--border);
             border-radius: 18px;
-            box-shadow: var(--shadow);
             padding: 40px 36px;
             max-width: 360px;
             width: 100%;
         }
 
+        .bk-logo { width: 56px; height: 56px; margin-bottom: 22px; }
+        .bk-b { fill: var(--text); }
+        .bk-ring { fill: var(--surface); }
         .checkmark {
-            width: 110px;
-            height: 110px;
+            width: 84px;
+            height: 84px;
             margin-bottom: 24px;
         }
         .checkmark__circle {
@@ -103,13 +98,21 @@
 <body>
     <div class="container">
         <div class="card">
+            <svg class="bk-logo" viewBox="0 0 1024 1024" aria-hidden="true">
+                <g transform="translate(-115 -111)">
+                    <path class="bk-b" d="M366 739V320.5a80.5 80.5 0 0 1 161 0V739z"/>
+                    <circle class="bk-b" cx="631" cy="739" r="265"/>
+                    <circle class="bk-ring" cx="628" cy="736" r="118"/>
+                    <circle fill="#ff5148" cx="628" cy="735" r="66"/>
+                </g>
+            </svg>
             <svg class="checkmark" viewBox="0 0 52 52">
                 <circle class="checkmark__circle" cx="26" cy="26" r="25" stroke-width="2"/>
                 <path class="checkmark__check" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M14.1 27.2l7.1 7.2 16.7-16.8"/>
             </svg>
 
             <div class="message">
-                <p class="primary" id="message">Configuration successful!</p>
+                <p class="primary" id="message">Saved. The gadget is joining your Wi-Fi.</p>
             </div>
         </div>
     </div>
@@ -117,7 +120,7 @@
     <script>
         window.addEventListener('load', function() {
             const params = new URLSearchParams(window.location.search);
-            const message = params.get('message') || 'Configuration successful!';
+            const message = params.get('message') || 'Saved. The gadget is joining your Wi-Fi.';
             document.title = message;
             document.getElementById('message').textContent = message;
 

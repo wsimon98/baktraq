@@ -23,6 +23,7 @@ The software that runs on the gadget itself. Nothing private is compiled into it
 | Receiver address and gadget key kept in the settings area, set over USB or on the set-up page | USB works; the set-up page fields are written, not tried |
 | No assistant server needed: the gadget starts as a recorder only and contacts nobody | works |
 | Set-up hotspot is named `baktraq-XXXX` | written; not tried |
+| The set-up page the gadget shows a phone is in the app's colours, light and dark, with the logo | looked at in a browser with made-up data (`tools/preview_setup_page.py`); not yet opened from a gadget |
 | Loop: recording with no end, so that what was just said can still be kept. Double tap on, double tap off | works from the test console, live and with the receiver away |
 | In a loop, a tap keeps the last minutes, and a hold makes a recording that includes the minutes before it | works: the marks arrive at the right second; the phone app turns them into recordings |
 | A loop away from its receiver keeps the newest 70 minutes or so on the gadget and gives up the oldest | works; tried with the storage filled up beforehand. Erasing while recording took 21 ms at most and lost no audio |
@@ -44,9 +45,18 @@ Recording and talking to a voice assistant share one microphone, so the gadget d
 - **Idle:** black, the icon, the battery in the corner. A quiet line at the bottom appears only when there is something to say: `2 waiting` (recordings kept on the gadget), `Sending...`, `No Wi-Fi`.
 - **Recording:** a red frame that slowly breathes, and the running time. The bottom line says where the audio is going: `REC` in red (to the receiver, live), `REC  on gadget` in amber (being kept on the gadget), `REC  connecting` in grey (still looking for the receiver).
 - **After a recording:** `Saved 1:23`, `Kept on gadget 1:23`, or `Storage full. Kept 44:10`.
-- Wi-Fi set-up and the voice assistant keep the base firmware's own screens.
+- **Wi-Fi set-up:** the icon, `Wi-Fi set-up`, and the name of the gadget's own network to join from a phone (`baktraq-XXXX`), with the address of the set-up page under it. Written, not yet seen on a gadget.
+- The voice assistant keeps the base firmware's own screens.
 
 The pictures are what the firmware draws, read back over USB from a real gadget with [tools/screen_shot.py](tools/screen_shot.py).
+
+## The Wi-Fi set-up page
+
+Four quick taps make the gadget open its own network, `baktraq-XXXX`. Join it from a phone and this page opens (or go to `192.168.4.1`). It follows the phone's light or dark mode.
+
+<img src="img/setup-page.jpg" width="240" alt="The set-up page: saved Wi-Fi, a new Wi-Fi with its password, and the networks in range">
+
+The picture is the page in a browser with made-up networks, not a photo of a phone on a gadget.
 
 ## When the receiver is out of reach
 
@@ -106,7 +116,7 @@ python ../flasher/baktraq_flash.py make-bundle work/build-baktraq baktraq-firmwa
 
 `build.sh` fetches xiaozhi-esp32 at the right commit, applies [patches/upstream.patch](patches/upstream.patch), adds the files in [src/](src/) and [components/](components/), and compiles in Espressif's own Docker image.
 
-`./build.sh test` also builds in a small console on the USB serial port, for testing without pressing buttons: `r` hold, `k` tap, `l` double tap, `y` triple tap, `s` state, `u` send what is kept now, `d` delete what is kept, `F` fill the storage with dummy loop data (to try a full storage without waiting an hour), `p` print the screen (turn it into a picture with [tools/screen_shot.py](tools/screen_shot.py)).
+`./build.sh test` also builds in a small console on the USB serial port, for testing without pressing buttons: `r` hold, `k` tap, `l` double tap, `y` triple tap, `w` four taps, `s` state, `u` send what is kept now, `d` delete what is kept, `F` fill the storage with dummy loop data (to try a full storage without waiting an hour), `p` print the screen (turn it into a picture with [tools/screen_shot.py](tools/screen_shot.py)).
 
 What is in this folder:
 
@@ -121,8 +131,8 @@ What is in this folder:
 | `src/partitions/v2/16m_baktraq.csv` | the flash layout: one firmware slot, a small assets area and 11 MB for kept audio |
 | `src/main/assets/common/baktraq_*.ogg` | the chimes: plain tones made by `tools/make_chimes.py` |
 | `src/sdkconfig.defaults.baktraq*` | build settings: this board, English, no update server |
-| `components/esp-wifi-connect/` | a copy of the [esp-wifi-connect](https://github.com/78/esp-wifi-connect) component (MIT, version 3.3.1) with two more fields on its set-up page: receiver address and gadget key |
-| `tools/` | `make_logo.py` (icon to C file), `make_chimes.py` (the chimes), `screen_shot.py` (test console output to picture) |
+| `components/esp-wifi-connect/` | a copy of the [esp-wifi-connect](https://github.com/78/esp-wifi-connect) component (MIT, version 3.3.1) with two more fields on its set-up page (receiver address and gadget key) and the page restyled to look like the app |
+| `tools/` | `make_logo.py` (icon to C file), `make_chimes.py` (the chimes), `screen_shot.py` (test console output to picture), `preview_setup_page.py` (the set-up page in a browser, no gadget needed) |
 
 ## Settings the gadget keeps
 

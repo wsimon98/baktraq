@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 #include <lvgl.h>
 
@@ -75,6 +76,20 @@ void BaktraqScreen::Attach(Display* display) {
     corner_ = Label(root_, &lv_font_montserrat_14, kQuiet);
     lv_obj_align(corner_, LV_ALIGN_TOP_RIGHT, -6, 4);
 
+    // Wi-Fi set-up: three short rows under the small icon; the bottom line carries the address.
+    setup_title_ = Label(root_, &lv_font_montserrat_14, kWhite);
+    setup_hint_ = Label(root_, &lv_font_montserrat_14, kQuiet);
+    setup_name_ = Label(root_, &lv_font_montserrat_14, kAmber);
+    int row = 54;
+    for (auto* label : {setup_title_, setup_hint_, setup_name_}) {
+        lv_obj_set_width(label, LV_PCT(100));
+        lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+        lv_obj_align(label, LV_ALIGN_TOP_MID, 0, row);
+        row += 17;
+    }
+    lv_label_set_text(setup_title_, "Wi-Fi set-up");
+    lv_label_set_text(setup_hint_, "Join on phone:");
+
     // The frame is four thin bars, so a breath redraws only the edges, not the whole screen.
     for (int i = 0; i < 4; i++) {
         frame_[i] = lv_obj_create(root_);
@@ -116,7 +131,11 @@ void BaktraqScreen::Apply(Look look) {
     Show(root_, look != Look::kHidden);
     Show(logo_big_, look == Look::kLogo);
     Show(corner_, look == Look::kLogo);
-    Show(logo_small_, look == Look::kRecording);
+    Show(logo_small_, look == Look::kRecording || look == Look::kSetup);
+    Show(setup_title_, look == Look::kSetup);
+    Show(setup_hint_, look == Look::kSetup);
+    Show(setup_name_, look == Look::kSetup);
+    lv_obj_align(line_, LV_ALIGN_BOTTOM_MID, 0, look == Look::kSetup ? -4 : -8);
     Show(timer_, look == Look::kRecording);
     for (auto* bar : frame_) {
         Show(bar, look == Look::kRecording);
@@ -158,6 +177,28 @@ void BaktraqScreen::ShowLogo(const char* line, const char* corner) {
     }
     if (strcmp(lv_label_get_text(corner_), corner ? corner : "") != 0) {
         lv_label_set_text(corner_, corner ? corner : "");
+    }
+}
+
+void BaktraqScreen::ShowSetup(const char* hotspot, const char* address) {
+    if (root_ == nullptr) {
+        return;
+    }
+    DisplayLockGuard lock(display_);
+    Apply(Look::kSetup);
+    if (hotspot != nullptr) {
+        if (strcmp(lv_label_get_text(setup_name_), hotspot) != 0) {
+            lv_label_set_text(setup_name_, hotspot);
+        }
+        Show(toast_, false);   // the base firmware's long hint says the same thing, over our rows
+        toast_left_ms_ = 0;
+    }
+    if (address != nullptr) {
+        setup_address_ = address;
+    }
+    lv_obj_set_style_text_color(line_, lv_color_hex(kQuiet), 0);
+    if (setup_address_ != lv_label_get_text(line_)) {
+        lv_label_set_text(line_, setup_address_.c_str());
     }
 }
 
